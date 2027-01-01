@@ -115,10 +115,10 @@ def _finish(job: Job) -> None:
     try:
         with db.tx() as c:
             c.execute(
-                "UPDATE runs SET ended_at = ?, status = ?, fetched = ?, active = ?, passed = ?, error = ? "
+                "UPDATE runs SET ended_at = ?, status = ?, fetched = ?, active = ?, passed = ?, injected = ?, error = ? "
                 "WHERE job_id = ?",
                 (job.ended_at, job.status.value, s.get("fetched"), s.get("active"), s.get("passed"),
-                 s.get("error"), job.id),
+                 s.get("injected"), s.get("error"), job.id),
             )
     except Exception:
         logger.exception("Could not record job end")
@@ -181,12 +181,14 @@ async def _execute_trackerping(job: Job, app_state) -> None:
             "fetched": summary.fetched,
             "active":  summary.active,
             "passed":  summary.passed,
+            "injected": summary.injected,
             "success": summary.success,
             "error":   summary.error,
         }
         job.status = JobStatus.DONE if summary.success else JobStatus.FAILED
         await notify_module.notify_run_complete(
-            config, env, summary.success, summary.fetched, summary.active, summary.passed, summary.error
+            config, env, summary.success, summary.fetched, summary.active, summary.passed, summary.error,
+            injected=summary.injected,
         )
     except asyncio.CancelledError:
         job.status = JobStatus.ABORTED

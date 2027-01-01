@@ -40,6 +40,7 @@ async def ping(request: Request):
         "version": __version__,
         "scheduler_running": bool(scheduler and scheduler.is_running()),
         "timezone": scheduler_module.tz_name(),
+        "auth_required": bool(env.pulsarr_api_key),
     }
 
 
@@ -84,6 +85,10 @@ async def get_config(request: Request):
         "pushover_token": "********" if e.pushover_token  else "",
         "github_token":  "********"  if e.github_token    else "",
         "webhook_url":   "********"  if e.webhook_url     else "",
+        "ntfy_url":      "********"  if e.ntfy_url        else "",
+        "ollama":        f"{e.ollama_model} @ {e.ollama_url}" if e.ollama_url and e.ollama_model else "",
+        "vpn_container": e.vpn_container,
+        "api_key":       "********"  if e.pulsarr_api_key else "",
     }
 
 
@@ -98,7 +103,8 @@ async def post_config(request: Request):
         return JSONResponse({"ok": False, "error": "JSON object required"}, status_code=422)
 
     # Strip any credential fields the client may have sent — they live in env only
-    for key in ("qbt_url", "qbt_user", "qbt_pass", "pushover_user", "pushover_token", "github_token", "webhook_url"):
+    for key in ("qbt_url", "qbt_user", "qbt_pass", "pushover_user", "pushover_token", "github_token",
+                "webhook_url", "ntfy_url", "ollama", "vpn_container", "api_key"):
         body.pop(key, None)
 
     # The GUI only ever sees the masked proxy URL. If it is sent back unchanged,
@@ -123,16 +129,61 @@ async def post_config(request: Request):
 
 @router.get("/tracker-history", tags=["trackers"])
 async def get_tracker_history():
+    """Raw per-run history. Can be large; the GUI uses /tracker-stats."""
     return await asyncio.to_thread(history_module.load_history)
 
-
-# ---------------------------------------------------------------------------
-# Tracker scores
-# ---------------------------------------------------------------------------
 
 @router.get("/tracker-scores", tags=["trackers"])
 async def get_tracker_scores():
     return scoring_module.load_scores()
+
+
+def _build_tracker_stats() -> dict:
+    stats = history_module.tracker_stats()
+    scores = {s["url"]: s for s in scoring_module.load_scores()}
+    sleeping = sleep_module.load_sleep_state()
+    dormant = sleep_module.get_dormant_set(sleeping)
+    feedback = scoring_module.load_feedback()
+    trackers = []
+    for url, st in stats.items():
+        sc = scores.get(url) or {}
+        entry = sleeping.get(url)
+        trackers.append({
+            "url": url,
+            "up": st["last_up"],
+            "last_ts": st["last_ts"],
+            "runs": st["runs"],
+            "uptime_pct": st["uptime_pct"],
+            "avg_latency_ms": st["avg_latency_ms"],
+            "consec_fails": st["consec_fails"],
+            "coverage_pct": round(100 * st["coverage"], 1) if st["coverage"] is not None else None,
+            "open": st["open"],
+            "sources": st["sources"],
+            "score": sc.get("total"),
+            "components": sc.get("components"),
+            "selected": bool(sc.get("selected")),
+            "reason": sc.get("reason", ""),
+            "state": entry.state if url in dormant else "active",
+            "failures": entry.failures if entry else 0,
+            "sleep_until": entry.sleep_until if url in dormant else None,
+            "feedback": feedback.get(url),
+        })
+    # Dormant trackers with no result inside the statistics window still belong on the page
+    for url in dormant - stats.keys():
+        entry = sleeping[url]
+        trackers.append({
+            "url": url, "up": False, "last_ts": entry.last_failure, "runs": 0, "uptime_pct": 0.0,
+            "avg_latency_ms": None, "consec_fails": entry.failures, "coverage_pct": None, "open": None,
+            "sources": None, "score": None, "components": None, "selected": False, "reason": "",
+            "state": entry.state, "failures": entry.failures, "sleep_until": entry.sleep_until, "feedback": None,
+        })
+    return {"meta": history_module.meta(), "injected": scoring_module.load_injected(), "trackers": trackers}
+
+
+@router.get("/tracker-stats", tags=["trackers"])
+async def get_tracker_stats():
+    """One row per tracker in the current pool: everything the Stats tab shows."""
+    return await asyncio.to_thread(_build_tracker_stats)
 
 
 # ---------------------------------------------------------------------------

@@ -167,7 +167,7 @@ class _Env:
     ("198.51.100.1", None, "no such container", "could not be reached"),
     (None, "203.0.113.9", None, "cannot be compared"),            # host IP unknown: cannot prove they differ
 ])
-def test_run_refuses_to_touch_trackers_unless_vpn_is_proven(monkeypatch, host_ip, vpn_ip, vpn_error, expect):
+def test_run_refuses_to_touch_anything_unless_vpn_is_proven(monkeypatch, host_ip, vpn_ip, vpn_error, expect):
     from app.config import AppConfig
 
     async def fake_host_ip(timeout=8.0):
@@ -182,8 +182,9 @@ def test_run_refuses_to_touch_trackers_unless_vpn_is_proven(monkeypatch, host_ip
     monkeypatch.setattr(network, "fetch_host_ip", fake_host_ip)
     monkeypatch.setattr(network, "fetch_vpn_ip", fake_vpn_ip)
     monkeypatch.setattr(run_module.collect, "collect_all", must_not_run)
-    monkeypatch.setattr(run_module.ping, "ping_all", must_not_run)
-    monkeypatch.setattr(run_module.latency, "measure_all", must_not_run)
+    monkeypatch.setattr(run_module.probe, "probe_all", must_not_run)
+    monkeypatch.setattr(run_module.docker_util, "run_in_vpn", must_not_run)
+    monkeypatch.setattr(run_module.qbt.QbtClient, "login", must_not_run)
 
     lines, seen = [], {}
 
@@ -193,3 +194,42 @@ def test_run_refuses_to_touch_trackers_unless_vpn_is_proven(monkeypatch, host_ip
     summary = asyncio.run(run_module.run_trackerping(AppConfig(), _Env(), "vpn", log, seen.update))
     assert summary.success is False and expect in summary.error
     assert seen["verified"] is False
+
+
+def test_vpn_mode_never_probes_in_process(monkeypatch):
+    """In VPN mode the probe must go through the worker container, never probe_all() directly."""
+    calls = {}
+
+    async def must_not_run(*a, **k):
+        raise AssertionError("probed from Pulsarr's own network in VPN mode")
+
+    async def fake_run_in_vpn(container, command, *, image, stdin=None, timeout=120):
+        import json as _json
+        calls["container"], calls["command"], calls["image"] = container, command, image
+        request = _json.loads(stdin)
+        return _json.dumps([{"url": u, "up": True, "latency_ms": 12} for u in request["urls"]])
+
+    monkeypatch.setattr(run_module.probe, "probe_all", must_not_run)
+    monkeypatch.setattr(run_module.docker_util, "run_in_vpn", fake_run_in_vpn)
+    urls = ["udp://a.example:1/announce", "http://b.example/announce"]
+    results = asyncio.run(run_module._probe(urls, [b"x" * 20], vpn_container="gluetun", image="img", proxy_url=None))
+    assert [r.url for r in results] == urls and all(r.up for r in results)
+    assert calls == {"container": "gluetun", "command": ["python3", "-m", "app.probe_worker"], "image": "img"}
+
+
+# --- API key ---------------------------------------------------------------
+
+def test_api_key_gate(client, monkeypatch):
+    from app.config import env
+    assert client.get("/api/config").status_code == 200              # no key configured: open
+    monkeypatch.setattr(env, "pulsarr_api_key", "s3cret-key")
+    assert client.get("/api/config").status_code == 401
+    assert client.post("/api/jobs/run/trackerping").status_code == 401
+    assert client.get("/api/ping").json()["auth_required"] is True   # health check stays open
+    assert client.get("/").status_code == 200                        # the page itself holds no data
+    assert client.get("/api/config", headers={"X-Api-Key": "wrong"}).status_code == 401
+    assert client.get("/api/config", headers={"X-Api-Key": "s3cret-key"}).status_code == 200
+    assert client.post("/api/auth", json={"key": "nope"}).status_code == 401
+    assert client.post("/api/auth", json={"key": "s3cret-key"}).status_code == 200
+    assert client.get("/api/config").status_code == 200              # cookie now carries the key
+    assert "s3cret-key" not in client.get("/api/config").text

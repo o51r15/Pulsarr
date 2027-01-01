@@ -17,7 +17,6 @@ import asyncio
 import json
 import logging
 import re
-import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -26,7 +25,6 @@ from urllib.parse import urlparse
 import aiohttp
 
 from . import urls as urls_module
-from .. import docker_util
 from ..fsutil import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -84,7 +82,7 @@ class WebsiteScrapeSource:
 @dataclass
 class CollectionResult:
     trackers: set[str] = field(default_factory=set)
-    counts: dict[str, int] = field(default_factory=dict)   # per-source counts for logging
+    source_counts: dict[str, int] = field(default_factory=dict)   # url -> number of sources listing it
     ipv6_filtered: int = 0
     invalid_filtered: int = 0
 
@@ -100,21 +98,25 @@ async def fetch_raw_lists(
     session: aiohttp.ClientSession,
     urls: list[str],
     log: LogFn,
-) -> set[str]:
-    found: set[str] = set()
+) -> list[set[str]]:
+    """One set of raw lines per list URL. Lists are downloaded concurrently."""
     await log(f"Step 1a: Downloading {len(urls)} raw list URL(s)...", "info")
-    for url in urls:
+
+    async def one(url: str) -> set[str] | Exception:
         try:
             text = await fetch_text(session, url)
-            lines = [
-                ln.strip() for ln in text.split("\n")
-                if ln.strip() and VALID_SCHEMES.match(ln.strip())
-            ]
-            found.update(lines)
-            await log(f"  {len(lines)} from: {url}", "info")
+            return {ln.strip() for ln in text.split("\n") if ln.strip() and VALID_SCHEMES.match(ln.strip())}
         except Exception as exc:
-            await log(f"  Failed: {url} ({type(exc).__name__}: {exc})", "warn")
-    return found
+            return exc
+
+    out: list[set[str]] = []
+    for url, result in zip(urls, await asyncio.gather(*[one(u) for u in urls]), strict=True):
+        if isinstance(result, Exception):
+            await log(f"  Failed: {url} ({type(result).__name__}: {result})", "warn")
+        else:
+            out.append(result)
+            await log(f"  {len(result)} from: {url}", "info")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -184,10 +186,10 @@ async def fetch_github_repos(
     github_token: str,
     cache_file: Path,
     log: LogFn,
-) -> set[str]:
+) -> list[set[str]]:
     if not repos:
         await log("Step 1b: No GitHub repos configured.", "info")
-        return set()
+        return []
 
     headers = {"User-Agent": DEFAULT_USER_AGENT}
     if github_token:
@@ -200,7 +202,7 @@ async def fetch_github_repos(
         except Exception:
             cache = {}
 
-    found: set[str] = set()
+    found: list[set[str]] = []
     await log(f"Step 1b: Fetching {len(repos)} GitHub repo(s)...", "info")
 
     for repo in repos:
@@ -223,7 +225,7 @@ async def fetch_github_repos(
             except Exception as exc:
                 logger.warning("Failed to download %s: %s", file_url, exc)
 
-        found.update(repo_trackers)
+        found.append(repo_trackers)
         await log(f"  {len(repo_trackers)} from: {label}", "info")
 
     try:
@@ -242,19 +244,19 @@ async def fetch_website_scrapes(
     session: aiohttp.ClientSession,
     sites: list[WebsiteScrapeSource],
     log: LogFn,
-) -> set[str]:
+) -> list[set[str]]:
     if not sites:
         await log("Step 1c: No website scrape sources configured.", "info")
-        return set()
+        return []
 
-    found: set[str] = set()
+    found: list[set[str]] = []
     await log(f"Step 1c: Scraping {len(sites)} website(s)...", "info")
 
     for site in sites:
         try:
             text = await fetch_text(session, site.url)
             matches = {m.rstrip("/") for m in SCRAPE_PATTERN.findall(text)}
-            found.update(matches)
+            found.append(matches)
             label = site.label or site.url
             await log(f"  {len(matches)} from: {label}", "info")
         except Exception as exc:
@@ -264,129 +266,31 @@ async def fetch_website_scrapes(
 
 
 # ---------------------------------------------------------------------------
-# Hostname resolution and deduplication
+# Blacklists
 # ---------------------------------------------------------------------------
 
-# Default port assumptions when none is specified in the URL
-_DEFAULT_PORT = {"http": 80, "https": 443, "ws": 80, "wss": 443}
-
-# Lower number = preferred when picking one URL from a duplicate group
-_PROTO_PRIORITY = {"udp": 0, "http": 1, "https": 2, "ws": 3, "wss": 4}
-
-
-async def _resolve_ip(host: str, loop, timeout: float = 5.0) -> str | None:
-    """Resolve a hostname to its first IPv4 address. Returns None on any failure."""
-    try:
-        infos = await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
-                lambda: socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM),
-            ),
-            timeout=timeout,
-        )
-        return infos[0][4][0] if infos else None
-    except Exception:
-        return None
-
-
-async def _resolve_all_via_container(
-    urls: set[str],
-    vpn_container: str,
-    image: str,
-) -> list[tuple[str, str | None]]:
+async def fetch_blacklist(session: aiohttp.ClientSession, urls: list[str], log: LogFn) -> set[str]:
     """
-    Resolves tracker hostnames inside an ephemeral container sharing the VPN
-    network namespace so DNS queries exit through the tunnel.
-    Raises docker_util.WorkerError if the container fails.
+    Hostnames of trackers that public blacklists mark as malicious or broken.
+    Each line is a tracker URL, optionally followed by "# reason". A blacklist
+    that cannot be fetched is reported and skipped; it never fails the run.
     """
-    out = await docker_util.run_in_vpn(
-        vpn_container, ["python3", "-m", "app.dns_worker"],
-        image=image, stdin="\n".join(urls), timeout=180,
-    )
-    return [(item["url"], item.get("ip")) for item in json.loads(out)]
-
-
-async def resolve_and_deduplicate(
-    urls: set[str],
-    log: LogFn,
-    vpn_container: str = "",
-    image: str = "",
-    resolve: bool = True,
-    concurrency: int = 50,
-) -> set[str]:
-    """
-    Removes URLs that point at the same tracker.
-
-    UDP trackers are grouped by (IP, port): different hostnames on one address
-    are the same server. HTTP-family trackers are grouped by (hostname, port)
-    only, because many unrelated trackers share one CDN or shared-host IP and
-    are told apart by hostname.
-
-    Selection within a group: UDP preferred, then the shorter URL.
-
-    Where the lookups run:
-      vpn_container set  -> inside the VPN container (DNS leaves through the tunnel)
-      resolve=False      -> no lookups at all (proxy mode: nothing may go direct)
-      otherwise          -> in-process
-
-    A failed lookup never drops a tracker; it is grouped by hostname instead.
-    """
-    udp_urls = {u for u in urls if u.startswith("udp://")}
-    await log(f"Checking {len(urls)} trackers for duplicates...", "info")
-
-    meta: dict[str, tuple[str, str, int]] = {}
+    hosts: set[str] = set()
     for url in urls:
-        p = urlparse(url)
-        scheme = p.scheme.lower()
-        meta[url] = (scheme, p.hostname or "", p.port or _DEFAULT_PORT.get(scheme, 80))
-
-    resolved: dict[str, str | None] = {}
-    if not resolve:
-        await log("  Hostname lookups skipped in proxy mode; deduplicating by hostname only.", "info")
-    elif vpn_container and udp_urls:
-        await log(f"  Resolving {len(udp_urls)} UDP hostnames through VPN container '{vpn_container}'...", "info")
         try:
-            resolved = dict(await _resolve_all_via_container(udp_urls, vpn_container, image))
-        except (docker_util.WorkerError, ValueError, KeyError, TypeError) as exc:
-            await log(f"  DNS worker failed ({exc}). Deduplicating by hostname only this run.", "warn")
-    elif udp_urls:
-        loop = asyncio.get_running_loop()
-        sem = asyncio.Semaphore(concurrency)
-
-        async def _one(url: str) -> tuple[str, str | None]:
-            async with sem:
-                return url, await _resolve_ip(meta[url][1], loop)
-
-        resolved = dict(await asyncio.gather(*[_one(u) for u in udp_urls]))
-
-    groups: dict[tuple, list[str]] = {}
-    for url in urls:
-        scheme, host, port = meta[url]
-        ip = resolved.get(url) if scheme == "udp" else None
-        if ip:
-            key = ("udp-ip", ip, port)
-        elif scheme == "udp":
-            key = ("udp-host", host, port)
-        else:
-            # ws/wss and http/https on one host:port are the same listener
-            key = ("web", host, port, p_path(url))
-        groups.setdefault(key, []).append(url)
-
-    kept: set[str] = set()
-    for group_urls in groups.values():
-        kept.add(min(group_urls, key=lambda u: (_PROTO_PRIORITY.get(meta[u][0], 9), len(u), u)))
-
-    dupes = len(urls) - len(kept)
-    if dupes:
-        await log(f"Removed {dupes} duplicate tracker(s). {len(kept)} remain.", "info")
-    else:
-        await log(f"No duplicates found. {len(kept)} trackers ready.", "info")
-    return kept
-
-
-def p_path(url: str) -> str:
-    """Announce path with a trailing slash ignored, for duplicate grouping."""
-    return urlparse(url).path.rstrip("/")
+            text = await fetch_text(session, url)
+        except Exception as exc:
+            await log(f"  Blacklist unavailable: {url} ({type(exc).__name__}: {exc})", "warn")
+            continue
+        for line in text.split("\n"):
+            candidate = line.split("#", 1)[0].strip()
+            normalized = urls_module.normalize(candidate) if candidate else None
+            if normalized:
+                hosts.add(urlparse(normalized).hostname or "")
+    hosts.discard("")
+    if urls:
+        await log(f"Blacklist: {len(hosts)} tracker host(s) excluded from injection.", "info")
+    return hosts
 
 
 # ---------------------------------------------------------------------------
@@ -407,39 +311,30 @@ async def collect_all(
 
     await log("=== Collecting trackers from all sources ===", "step")
 
-    raw = await fetch_raw_lists(session, tracker_urls, log)
-    result.trackers.update(raw)
-
-    before_gh = len(result.trackers)
-    gh = await fetch_github_repos(session, github_repos, github_token, cache_file, log)
-    result.trackers.update(gh)
-    if github_repos:
-        await log(f"  GitHub total: {len(result.trackers) - before_gh} new unique trackers.", "info")
-
-    before_web = len(result.trackers)
-    web = await fetch_website_scrapes(session, website_scrapes, log)
-    result.trackers.update(web)
-    if website_scrapes:
-        await log(f"  Website total: {len(result.trackers) - before_web} new unique trackers.", "info")
-
+    per_source: list[set[str]] = []
+    per_source += await fetch_raw_lists(session, tracker_urls, log)
+    per_source += await fetch_github_repos(session, github_repos, github_token, cache_file, log)
+    per_source += await fetch_website_scrapes(session, website_scrapes, log)
     if manual_trackers:
-        before_manual = len(result.trackers)
-        result.trackers.update(manual_trackers)
-        await log(f"Step 1d: {len(result.trackers) - before_manual} manual trackers added.", "info")
+        per_source.append(set(manual_trackers))
+        await log(f"Step 1d: {len(manual_trackers)} manual tracker(s).", "info")
     else:
         await log("Step 1d: No manual trackers configured.", "info")
 
-    raw_count = len(result.trackers)
-    result.trackers, result.ipv6_filtered, result.invalid_filtered = urls_module.normalize_many(result.trackers)
+    everything = set().union(*per_source) if per_source else set()
+    raw_count = len(everything)
+    _, result.ipv6_filtered, result.invalid_filtered = urls_module.normalize_many(everything)
+    for raw in per_source:
+        valid, _, _ = urls_module.normalize_many(raw)
+        for url in valid:
+            result.source_counts[url] = result.source_counts.get(url, 0) + 1
+    result.trackers = set(result.source_counts)
 
     if result.invalid_filtered:
-        await log(
-            f"  Dropped {result.invalid_filtered} malformed URL(s) out of {raw_count} collected.", "warn"
-        )
+        await log(f"  Dropped {result.invalid_filtered} malformed URL(s) out of {raw_count} collected.", "warn")
     await log(
-        f"[OK] Collection complete: {len(result.trackers)} unique trackers. "
+        f"[OK] Collection complete: {len(result.trackers)} unique trackers from {len(per_source)} source(s). "
         f"IPv6-only filtered: {result.ipv6_filtered}.",
         "ok",
     )
-
     return result

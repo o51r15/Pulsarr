@@ -45,10 +45,13 @@ class Env(BaseSettings):
     pushover_token: str = ""
     github_token:   str = ""
     webhook_url:    str = ""
-    ollama_url:     str = ""     # e.g. http://192.168.1.x:11434 — empty disables quality assessment entirely
+    ollama_url:     str = ""     # e.g. http://192.168.1.x:11434 — enables the Discovery source assessment
     ollama_model:   str = ""     # e.g. gemma4:latest — must be explicitly set, no default model assumed
     vpn_container:  str = ""     # e.g. gluetun — name of the VPN container to route pings through
     pulsarr_image:  str = ""     # image used for worker containers; empty = the image this container runs
+    pulsarr_api_key: str = ""    # when set, the GUI and API require this key
+    ntfy_url:       str = ""     # full topic URL, e.g. https://ntfy.sh/my-topic
+    ntfy_token:     str = ""     # optional access token for a protected topic
 
     @field_validator("qbt_url", "ollama_url")
     @classmethod
@@ -60,43 +63,81 @@ class Env(BaseSettings):
 # File-based config — non-sensitive settings
 # ---------------------------------------------------------------------------
 
+DEFAULT_BLACKLIST_URL = "https://raw.githubusercontent.com/ngosang/trackerslist/master/blacklist.txt"
+
+
 class AppConfig(BaseModel):
     """
     Stored in /app/data/config.json.
     Editable via the GUI Config tab or direct file edit.
     """
     history_days:        int         = 7
-    latency_timeout_ms:  int         = 3000
     max_trackers:        int         = 20
     proxy_url:           str         = ""
-    connection_mode:     str         = "direct"   # "direct" | "proxy" — vpn is auto-detected
+    connection_mode:     str         = "direct"   # "direct" | "proxy" — ignored when VPN_CONTAINER is set
     pushover_notify:     bool        = False
     webhook_notify:      bool        = False
+    ntfy_notify:         bool        = False
     tracker_urls:        List[str]   = [
         "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt"
     ]
+    blacklist_urls:      List[str]   = [DEFAULT_BLACKLIST_URL]
+
+    # --- What counts as "best" -------------------------------------------------
+    # Coverage: which torrents the trackers are asked about.
+    #   "library" — a sample of the public torrents in qBittorrent
+    #   "custom"  — the hashes / magnet links in coverage_hashes
+    #   "off"     — coverage is not measured
+    coverage_mode:       str         = "library"
+    coverage_hashes:     List[str]   = []
+    prefer_udp:          bool        = True
+
+    # --- Injection rules -------------------------------------------------------
+    min_score:           int         = 0          # trackers scoring below this are never injected
+    max_latency_ms:      int         = 0          # 0 = no limit
+    min_inject:          int         = 5          # fewer eligible than this: keep qBittorrent's current list
+    # Existing torrents: "stalled" (public torrents stuck with no peers), "all" (every public torrent), "off"
+    inject_existing:     str         = "stalled"
 
     @field_validator("connection_mode")
     @classmethod
     def validate_mode(cls, v: str) -> str:
-        if v not in ("direct", "proxy"):
-            return "direct"
-        return v
+        return v if v in ("direct", "proxy") else "direct"
+
+    @field_validator("coverage_mode")
+    @classmethod
+    def validate_coverage(cls, v: str) -> str:
+        return v if v in ("library", "custom", "off") else "library"
+
+    @field_validator("inject_existing")
+    @classmethod
+    def validate_inject_existing(cls, v: str) -> str:
+        return v if v in ("stalled", "all", "off") else "stalled"
 
     @field_validator("history_days")
     @classmethod
     def clamp_history(cls, v: int) -> int:
         return max(1, min(v, 90))
 
-    @field_validator("latency_timeout_ms")
-    @classmethod
-    def clamp_latency(cls, v: int) -> int:
-        return max(500, min(v, 30_000))
-
     @field_validator("max_trackers")
     @classmethod
     def clamp_max_trackers(cls, v: int) -> int:
         return max(1, min(v, 500))
+
+    @field_validator("min_score")
+    @classmethod
+    def clamp_min_score(cls, v: int) -> int:
+        return max(0, min(v, 100))
+
+    @field_validator("max_latency_ms")
+    @classmethod
+    def clamp_max_latency(cls, v: int) -> int:
+        return max(0, min(v, 30_000))
+
+    @field_validator("min_inject")
+    @classmethod
+    def clamp_min_inject(cls, v: int) -> int:
+        return max(0, min(v, 500))
 
 
 def redact_proxy_url(proxy_url: str | None) -> str:

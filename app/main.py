@@ -16,8 +16,10 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+import hmac
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
 
 from . import __version__, db, legacy_import
 from .config import DATA_DIR, DB_FILE, load_app_config, env
@@ -88,6 +90,45 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url=None,
 )
+
+# ---------------------------------------------------------------------------
+# Optional API key
+# ---------------------------------------------------------------------------
+# With PULSARR_API_KEY set, every /api/ request must carry the key, either as
+# an X-Api-Key header (scripts) or as the cookie the GUI gets from /api/auth.
+# /api/ping stays open so container health checks keep working.
+
+AUTH_COOKIE = "pulsarr_key"
+_OPEN_PATHS = ("/api/ping", "/api/auth")
+
+
+def _key_ok(candidate: str | None) -> bool:
+    return bool(candidate) and hmac.compare_digest(candidate.encode(), env.pulsarr_api_key.encode())
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    if env.pulsarr_api_key and request.url.path.startswith("/api/") and request.url.path not in _OPEN_PATHS:
+        if not (_key_ok(request.headers.get("x-api-key")) or _key_ok(request.cookies.get(AUTH_COOKIE))):
+            return JSONResponse({"ok": False, "error": "API key required"}, status_code=401)
+    return await call_next(request)
+
+
+@app.post("/api/auth", include_in_schema=False)
+async def authenticate(request: Request):
+    """Exchanges the API key for a browser cookie so the GUI (and its log stream) can authenticate."""
+    try:
+        key = (await request.json()).get("key", "")
+    except Exception:
+        key = ""
+    if not env.pulsarr_api_key:
+        return {"ok": True, "required": False}
+    if not _key_ok(key):
+        return JSONResponse({"ok": False, "error": "Wrong API key"}, status_code=401)
+    response = JSONResponse({"ok": True, "required": True})
+    response.set_cookie(AUTH_COOKIE, key, httponly=True, samesite="strict", max_age=60 * 60 * 24 * 365)
+    return response
+
 
 app.include_router(router, prefix="/api")
 

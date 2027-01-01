@@ -123,7 +123,35 @@ CREATE TABLE schedules (
 );
 """
 
-MIGRATIONS = [SCHEMA_V1]
+SCHEMA_V2 = """
+-- What each probe learned beyond up/down
+ALTER TABLE probe_results ADD COLUMN open    INTEGER;
+ALTER TABLE probe_results ADD COLUMN sampled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE probe_results ADD COLUMN covered INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE trackers ADD COLUMN sources INTEGER NOT NULL DEFAULT 1;   -- how many source lists carry it
+ALTER TABLE trackers ADD COLUMN ip      TEXT;
+
+-- What qBittorrent itself reports about each tracker across the library
+CREATE TABLE feedback (
+    url       TEXT PRIMARY KEY,
+    torrents  INTEGER NOT NULL,     -- torrents carrying this tracker
+    contacted INTEGER NOT NULL,     -- of those, how many qBittorrent has tried
+    working   INTEGER NOT NULL,     -- of those, how many report "working"
+    peers     INTEGER NOT NULL,     -- peers it returned, summed
+    updated   REAL    NOT NULL
+);
+
+-- The list currently set in qBittorrent
+CREATE TABLE injected (
+    url TEXT PRIMARY KEY,
+    pos INTEGER NOT NULL
+);
+
+ALTER TABLE runs ADD COLUMN injected INTEGER;
+"""
+
+MIGRATIONS = [SCHEMA_V1, SCHEMA_V2]
 
 
 def init(path: Path | str) -> None:
