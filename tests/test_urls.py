@@ -58,3 +58,47 @@ def test_repo_blacklist_files_are_not_tracker_lists():
     from app.core.collect import _is_tracker_list_path
     assert _is_tracker_list_path("trackers_best.txt") and _is_tracker_list_path("lists/All.TXT")
     assert not _is_tracker_list_path("blacklist.txt") and not _is_tracker_list_path("README.md")
+
+
+def test_fetch_text_reads_the_whole_body_even_when_it_arrives_in_pieces():
+    import asyncio
+    import aiohttp
+    from aiohttp import web
+    from app.core import collect
+
+    lines = [f"udp://t{i}.example:6969/announce" for i in range(5000)]
+
+    async def slow(request):
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        for i in range(0, len(lines), 500):
+            await resp.write(("\n".join(lines[i:i + 500]) + "\n").encode())
+            await asyncio.sleep(0.01)
+        return resp
+
+    async def missing(request):
+        return web.Response(status=404, text="nope")
+
+    async def scenario():
+        app = web.Application()
+        app.add_routes([web.get("/list.txt", slow), web.get("/gone.txt", missing)])
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                text = await collect.fetch_text(session, f"{base}/list.txt")
+                try:
+                    await collect.fetch_text(session, f"{base}/gone.txt")
+                    status_error = None
+                except collect.SourceError as exc:
+                    status_error = str(exc)
+        finally:
+            await runner.cleanup()
+        return text, status_error
+
+    text, status_error = asyncio.run(scenario())
+    assert text.split() == lines
+    assert status_error == "HTTP 404"

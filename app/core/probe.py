@@ -216,7 +216,13 @@ async def _get_bencoded(session: aiohttp.ClientSession, url: URL, timeout: float
     ) as resp:
         if resp.status >= 500:
             raise aiohttp.ClientError(f"HTTP {resp.status}")
-        body = await resp.content.read(MAX_RESPONSE_BYTES)
+        chunks, size = [], 0
+        async for chunk in resp.content.iter_chunked(16384):      # read(n) alone can return a partial body
+            chunks.append(chunk)
+            size += len(chunk)
+            if size >= MAX_RESPONSE_BYTES:
+                break
+        body = b"".join(chunks)
         status = resp.status
     try:
         data = bencode.decode(body)

@@ -57,8 +57,15 @@ async def fetch_text(
     ) as resp:
         if resp.status != 200:
             raise SourceError(f"HTTP {resp.status}")
-        raw = await resp.content.read(MAX_SOURCE_BYTES)
-        return raw.decode(resp.charset or "utf-8", errors="ignore")
+        # content.read(n) returns whatever has arrived so far, not the whole body:
+        # read chunk by chunk until the end (or the cap).
+        chunks, size = [], 0
+        async for chunk in resp.content.iter_chunked(65536):
+            chunks.append(chunk)
+            size += len(chunk)
+            if size >= MAX_SOURCE_BYTES:
+                break
+        return b"".join(chunks)[:MAX_SOURCE_BYTES].decode(resp.charset or "utf-8", errors="ignore")
 
 
 # ---------------------------------------------------------------------------
