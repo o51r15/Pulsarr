@@ -6,6 +6,12 @@ on:
   create:
   workflow_dispatch:
 
+# A new branch fires both `push` and `create`. Run them one after the other,
+# or the two pushes race for the same ref on Gitea and one fails.
+concurrency:
+  group: gitea-sync
+  cancel-in-progress: false
+
 jobs:
   mirror:
     runs-on: ubuntu-latest
