@@ -95,11 +95,11 @@ def test_selection_rules():
 
 def test_selection_prefers_different_operators():
     scores = [
-        _score("udp://t1.big.example:1/a", 99, ip="10.0.0.1"),
-        _score("udp://t2.big.example:2/a", 98, ip="10.0.0.2"),
-        _score("udp://t3.big.example:3/a", 97, ip="10.0.0.3"),
-        _score("udp://alias.other.example:1/a", 96, ip="10.0.0.1"),    # different name, same server as t1
-        _score("udp://solo.example:1/a", 60, ip="10.0.0.9"),
+        _score("udp://t1.big.example:1/a", 99, ip="10.1.0.1"),
+        _score("udp://t2.big.example:2/a", 98, ip="10.2.0.1"),
+        _score("udp://t3.big.example:3/a", 97, ip="10.3.0.1"),
+        _score("udp://alias.other.example:1/a", 96, ip="10.1.0.1"),    # different name, same server as t1
+        _score("udp://solo.example:1/a", 60, ip="10.9.0.1"),
         _score("http://indie.example/a", 55),
     ]
     assert scoring.select(scores, 3) == ["udp://t1.big.example:1/a", "udp://solo.example:1/a", "http://indie.example/a"]
