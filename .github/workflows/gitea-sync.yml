@@ -8,6 +8,9 @@ on:
 
 # A new branch fires both `push` and `create`. Run them one after the other,
 # or the two pushes race for the same ref on Gitea and one fails.
+permissions:
+  contents: read
+
 concurrency:
   group: gitea-sync
   cancel-in-progress: false

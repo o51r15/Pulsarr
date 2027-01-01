@@ -274,3 +274,24 @@ def test_api_key_gate(client, monkeypatch):
     assert client.post("/api/auth", json={"key": "s3cret-key"}).status_code == 200
     assert client.get("/api/config").status_code == 200              # cookie now carries the key
     assert "s3cret-key" not in client.get("/api/config").text
+    # the cookie holds a value derived from the key, never the key; the raw key is not accepted as a cookie
+    assert "s3cret-key" not in str(dict(client.cookies))
+    client.cookies.clear()
+    client.cookies.set("pulsarr_key", "s3cret-key")
+    assert client.get("/api/config").status_code == 401
+
+
+def test_error_replies_do_not_echo_exception_text(client):
+    r = client.post("/api/config", json={"max_trackers": "not-a-number"})
+    assert r.status_code == 422 and "container log" in r.json()["error"] and "not-a-number" not in r.text and "pydantic" not in r.text
+    r = client.post("/api/schedules", json={"minute": {"bad": 1}})
+    assert r.status_code == 422 and "pydantic" not in r.text and "validation" not in r.text.lower()
+
+
+def test_preview_refuses_local_addresses(client, monkeypatch):
+    from app import netguard
+    monkeypatch.setattr(netguard, "_allow_local", False)
+    for url in ("http://127.0.0.1:7274/api/config", "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"):
+        r = client.post("/api/tracker-sources/preview", json={"url": url, "source_type": "raw_list"})
+        assert r.status_code in (422, 502), url
+        assert r.json()["ok"] is False and "127.0.0.1" not in r.text and "passwd" not in r.text
