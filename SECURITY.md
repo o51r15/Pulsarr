@@ -18,7 +18,7 @@ A problem in qBittorrent, Gluetun, Docker or another program that Pulsarr works 
 
 ## Supported versions
 
-Only the latest image (`ghcr.io/o51r15/pulsarr:latest`) gets fixes. Update first and check whether the problem is still there.
+Only the [latest release](https://github.com/o51r15/Pulsarr/releases/latest) gets fixes. There are no fixes for older versions, so update first and check whether the problem is still there.
 
 ## Running it safely
 
