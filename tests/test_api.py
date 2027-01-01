@@ -139,6 +139,21 @@ def test_config_masks_secrets(client, monkeypatch):
     assert "secret-token" not in body and "hunter2" not in body
 
 
+def test_proxy_credentials_are_masked_and_survive_a_save(client):
+    secret = "socks5://user:s3cret@10.0.0.1:1080"
+    cfg = client.get("/api/config").json()
+    assert client.post("/api/config", json={**cfg, "proxy_url": secret}).json() == {"ok": True}
+    shown = client.get("/api/config").json()
+    assert shown["proxy_url"] == "socks5://***@10.0.0.1:1080" and "s3cret" not in str(shown)
+    # saving the form again (masked value comes back) must not destroy the stored URL
+    client.post("/api/config", json={**shown, "max_trackers": 25})
+    from app.main import app
+    assert app.state.config.proxy_url == secret and app.state.config.max_trackers == 25
+    # and a genuinely new value still replaces it
+    client.post("/api/config", json={**shown, "proxy_url": ""})
+    assert app.state.config.proxy_url == ""
+
+
 # --- VPN gate --------------------------------------------------------------
 
 class _Env:

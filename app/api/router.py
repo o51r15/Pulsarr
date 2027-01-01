@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from .. import __version__
-from ..config import AppConfig, save_app_config, env
+from ..config import AppConfig, redact_proxy_url, save_app_config, env
 from ..core import history as history_module
 from ..core import scoring as scoring_module
 from ..core import scheduler as scheduler_module
@@ -74,6 +74,8 @@ async def get_config(request: Request):
 
     return {
         **cfg.model_dump(),
+        # A proxy URL may carry user:password — show it with the credentials masked
+        "proxy_url": redact_proxy_url(cfg.proxy_url),
         # Credential presence indicators — never return actual values
         "qbt_url":       e.qbt_url        or "",
         "qbt_user":      e.qbt_user       or "",
@@ -98,6 +100,12 @@ async def post_config(request: Request):
     # Strip any credential fields the client may have sent — they live in env only
     for key in ("qbt_url", "qbt_user", "qbt_pass", "pushover_user", "pushover_token", "github_token", "webhook_url"):
         body.pop(key, None)
+
+    # The GUI only ever sees the masked proxy URL. If it is sent back unchanged,
+    # keep the stored one instead of saving the mask.
+    current: AppConfig = request.app.state.config
+    if body.get("proxy_url") == redact_proxy_url(current.proxy_url):
+        body["proxy_url"] = current.proxy_url
 
     try:
         config = AppConfig.model_validate(body)

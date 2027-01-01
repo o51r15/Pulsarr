@@ -99,6 +99,14 @@ class AppConfig(BaseModel):
         return max(1, min(v, 500))
 
 
+def redact_proxy_url(proxy_url: str | None) -> str:
+    """Proxy URL with any user:password replaced by ***, for logs and the API."""
+    if not proxy_url or "@" not in proxy_url:
+        return proxy_url or ""
+    scheme, sep, rest = proxy_url.partition("://")
+    return f"{scheme}{sep}***@{rest.rsplit('@', 1)[1]}"
+
+
 def load_app_config() -> AppConfig:
     if CONFIG_FILE.exists():
         try:

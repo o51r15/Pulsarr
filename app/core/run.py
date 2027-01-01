@@ -23,7 +23,7 @@ import aiohttp
 from . import collect, history, inject, latency, ping, scoring, sleep
 from . import sources as sources_module
 from .. import docker_util, network
-from ..config import DATA_DIR, AppConfig, Env
+from ..config import DATA_DIR, AppConfig, Env, redact_proxy_url
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,7 @@ async def run_trackerping(
     if vpn_container:
         await log(f"Pinging via container '{vpn_container}' (VPN-routed network).", "info")
     elif proxy_mode:
-        await log(f"Using proxy: {_redact(proxy_url)}", "info")
+        await log(f"Using proxy: {redact_proxy_url(proxy_url)}", "info")
         await log("NOTE: UDP trackers are skipped - proxies cannot tunnel UDP traffic.", "warn")
     else:
         await log("Pinging directly (no VPN or proxy).", "info")
@@ -275,10 +275,3 @@ async def run_trackerping(
     await log("SCRIPT_FINISHED_SUCCESSFULLY", "ok")
     return summary
 
-
-def _redact(proxy_url: str | None) -> str:
-    """Proxy URL with any user:password removed, for logs."""
-    if not proxy_url or "@" not in proxy_url:
-        return proxy_url or ""
-    scheme, _, rest = proxy_url.partition("://")
-    return f"{scheme}://***@{rest.rsplit('@', 1)[1]}"
