@@ -344,13 +344,19 @@ async def probe_all(
     udp = [u for u in urls if parsed[u][0] == "udp"]
     web = [u for u in urls if parsed[u][0] in ("http", "https")]
 
-    # --- UDP: resolve, then one probe per (ip, port) -------------------------
+    # One lookup per hostname. UDP needs the address to connect; for HTTP it is
+    # recorded so selection can tell when two names are the same server.
+    # In proxy mode nothing is resolved here: lookups would bypass the proxy.
+    ips: dict[str, str | None] = {}
+    if not proxy_url:
+        ips = await _resolve_all({parsed[u][1] for u in udp + web})
+
+    # --- UDP: one probe per (ip, port) ----------------------------------------
     udp_targets: list[tuple[str, str, int]] = []
     if proxy_url:
         for url in udp:
             results[url] = ProbeResult(url, None, note="UDP skipped in proxy mode")
     else:
-        ips = await _resolve_all({parsed[u][1] for u in udp})
         groups: dict[tuple[str, int], list[str]] = {}
         for url in udp:
             _, host, port = parsed[url]
@@ -397,6 +403,8 @@ async def probe_all(
         tasks = [guarded(u, _probe_udp(u, ip, port, hashes, random_hash, peer_id)) for u, ip, port in udp_targets]
         tasks += [guarded(u, _probe_http(session, u, hashes, random_hash, peer_id, http_proxy)) for u in web_targets]
         for r in await asyncio.gather(*tasks):
+            if r.ip is None:
+                r.ip = ips.get(parsed[r.url][1])
             results[r.url] = r
 
     return [results[u] for u in urls]

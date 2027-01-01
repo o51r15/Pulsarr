@@ -153,7 +153,7 @@ def test_http_trackers():
     res, (good, closed, parked, broken, missing, refused), seen = asyncio.run(scenario())
 
     g = res[good]
-    assert g.up is True and g.open is True and g.latency_ms >= 1
+    assert g.up is True and g.open is True and g.latency_ms >= 1 and g.ip == "127.0.0.1"
     assert (g.sampled, g.covered, g.seeders) == (3, 2, 15)
     # the info_hash must go out as 20 percent-encoded bytes, not double-encoded
     from urllib.parse import unquote_to_bytes

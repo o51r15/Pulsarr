@@ -91,6 +91,10 @@ def test_selection_prefers_different_operators():
         _score("http://indie.example/a", 55),
     ]
     assert scoring.select(scores, 3) == ["udp://t1.big.example:1/a", "udp://solo.example:1/a", "http://indie.example/a"]
+    # an IP-literal URL and a hostname URL for the same address are one operator
+    same = [_score("http://93.0.0.1:1337/a", 99, ip="93.0.0.1"), _score("udp://tracker.named.example:1337/a", 98, ip="93.0.0.1"),
+            _score("udp://other.example:1/a", 50, ip="10.9.9.9")]
+    assert scoring.select(same, 2) == ["http://93.0.0.1:1337/a", "udp://other.example:1/a"]
     # with room to spare, second entries per operator are allowed back in, best first
     assert scoring.select(scores, 5)[:2] == ["udp://t1.big.example:1/a", "udp://t2.big.example:2/a"]
     assert len(scoring.select(scores, 50)) == 6

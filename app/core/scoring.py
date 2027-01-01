@@ -159,8 +159,8 @@ def select(
       - closed tracker (refuses unknown torrents) that also has none of the sampled torrents
       - below min_score, or slower than max_latency_ms
 
-    Diversity: first one tracker per operator (same IP or same base domain),
-    then a second per operator, then whatever is left, until max_trackers.
+    Diversity: first one tracker per operator (same IP address or same base
+    domain), then a second per operator, then whatever is left, until max_trackers.
     """
     blacklist_hosts = blacklist_hosts or set()
     for s in scores:
@@ -179,8 +179,9 @@ def select(
 
     chosen: list[TrackerScore] = []
     per_operator: dict[str, int] = {}
-    used_ips: set[str] = set()
+    per_ip: dict[str, int] = {}
 
+    # Pass 1: one per operator and per address. Pass 2: a second one. Pass 3: anything eligible.
     for cap in (1, 2, None):
         for s in scores:
             if len(chosen) >= max_trackers:
@@ -188,16 +189,15 @@ def select(
             if not s.eligible or s.selected:
                 continue
             operator = base_domain(s.url)
-            if cap is not None:
-                if per_operator.get(operator, 0) >= cap:
-                    continue
-                if cap == 1 and s.ip and s.ip in used_ips:
-                    continue
+            if cap is not None and (
+                per_operator.get(operator, 0) >= cap or (s.ip and per_ip.get(s.ip, 0) >= cap)
+            ):
+                continue
             s.selected = True
             chosen.append(s)
             per_operator[operator] = per_operator.get(operator, 0) + 1
             if s.ip:
-                used_ips.add(s.ip)
+                per_ip[s.ip] = per_ip.get(s.ip, 0) + 1
 
     for s in scores:
         if s.eligible and not s.selected:
