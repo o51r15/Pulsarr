@@ -1,0 +1,35 @@
+# Pulsarr
+#
+# Save this file as docker-compose.yml, put your qBittorrent details in a file
+# called .env next to it (see the README), and run:  docker compose up -d
+#
+# Pulsarr stays on the normal Docker network and reaches qBittorrent by its
+# address on your network. With VPN_CONTAINER set, every connection to a
+# tracker is made from a short-lived container inside that VPN container's
+# network; that is what the Docker socket is for.
+
+services:
+  pulsarr:
+    image: ghcr.io/o51r15/pulsarr:latest
+    container_name: pulsarr
+    restart: unless-stopped
+    ports:
+      - "${PORT:-7374}:7374"
+    volumes:
+      - ./data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - QBT_URL=${QBT_URL}
+      - QBT_USER=${QBT_USER}
+      - QBT_PASS=${QBT_PASS}
+      - VPN_CONTAINER=${VPN_CONTAINER:-}
+      - TZ=${TZ:-UTC}
+      - PULSARR_API_KEY=${PULSARR_API_KEY:-}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - NTFY_URL=${NTFY_URL:-}
+      - NTFY_TOKEN=${NTFY_TOKEN:-}
+      - PUSHOVER_USER=${PUSHOVER_USER:-}
+      - PUSHOVER_TOKEN=${PUSHOVER_TOKEN:-}
+      - WEBHOOK_URL=${WEBHOOK_URL:-}
+      - OLLAMA_URL=${OLLAMA_URL:-}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-}

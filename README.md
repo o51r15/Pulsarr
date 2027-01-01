@@ -1,169 +1,194 @@
-# Pulsarr
+<div align="center">
 
-Keeps qBittorrent supplied with a short list of the **best** public trackers: the ones that actually have peers for your torrents, stay up, and answer quickly. Runs on a schedule or on demand.
+<img src="docs/logo.svg" alt="Pulsarr" width="420">
 
-Adding every tracker you can find to a torrent slows the client down. Pulsarr collects candidates from many sources, tests each one, scores them, and sets only the top few in qBittorrent.
+</div>
 
----
+A self-hosted tracker manager for qBittorrent: it collects public BitTorrent trackers from many lists, tests every one, works out which are best for the torrents you actually have, and keeps only those in qBittorrent.
 
-## Quick Start
+Adding every tracker you can find makes a torrent client slower, not faster. Pulsarr gives qBittorrent a short list instead, and refreshes it on a schedule.
 
-**1. Create a `docker-compose.yml`:**
+[![License: MIT](https://img.shields.io/badge/license-MIT-00d4ff.svg)](LICENSE)
+[![Tests](https://github.com/o51r15/Pulsarr/actions/workflows/test.yml/badge.svg)](https://github.com/o51r15/Pulsarr/actions/workflows/test.yml)
 
-```yaml
-services:
-  pulsarr:
-    image: ghcr.io/o51r15/pulsarr:latest
-    container_name: pulsarr
-    restart: unless-stopped
-    ports:
-      - "7374:7374"
-    volumes:
-      - ./data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      - QBT_URL=http://192.168.1.x:8080
-      - QBT_USER=admin
-      - QBT_PASS=yourpassword
-```
+![Pulsarr's Stats page: the trackers injected into qBittorrent, with coverage, uptime, latency and score for each](docs/screenshots/stats.png)
 
-**2. Start it:** `docker compose up -d`
+## What it does
 
-**3. Open the GUI:** `http://<your-host-ip>:7374` and hit **Run Now** on the Execution tab.
+You point Pulsarr at qBittorrent and give it some tracker lists. On each run it reads the lists, drops the duplicates and the blacklisted ones, and sends every tracker that's left one probe: is it up, how fast does it answer, does it accept torrents it hasn't seen, and how many of *your* torrents does it have seeders for.
 
----
+The trackers that come out on top are set as qBittorrent's "automatically add these trackers to new downloads" list. Torrents that are stuck with no peers can get them too.
 
-## VPN Setup (optional)
+It's built to keep that list right over time rather than to test once: trackers that keep failing are parked for a while, ones that go up and down lose points, and a run on a bad network night doesn't wipe out a good list.
 
-If qBittorrent runs behind a VPN container such as Gluetun, add one variable:
+## Features
 
-```yaml
-environment:
-  - VPN_CONTAINER=gluetun      # name of your running VPN container
-```
+- One probe per tracker that checks four things: alive, fast, open to new torrents, and carrying your torrents
+- A 0 to 100 score for every live tracker, with the breakdown on the Stats page
+- Diversity: twenty slots go to twenty different operators, not twenty names for one server
+- Works with a VPN container such as Gluetun. Every connection to a tracker goes through it, and the VPN is checked before every run
+- Or through a SOCKS5 or HTTP proxy, or directly
+- Sources: plain list URLs, whole GitHub repos, web pages, and trackers you type in
+- Discovery: finds new tracker lists and shows what's in them before you add one
+- A public blacklist of bad trackers, used by default
+- Adds trackers to stalled public torrents. Private torrents are never touched
+- Trackers that keep failing sleep for 48 hours, then 7 days, so runs stay short
+- A scheduler: daily, weekly, hourly or every so many minutes. A run missed while Pulsarr was off happens when it starts again
+- Notifications through ntfy, Pushover or a webhook
+- An optional API key for the page and the API
+- One small container and one SQLite file. No database server
 
-Pulsarr itself stays on the normal Docker network and reaches qBittorrent by its LAN address. What changes:
+## Screenshots
 
-- **Every connection to a tracker** (DNS lookup, probe, scrape) is made from a short-lived container started inside the VPN container's network namespace. Nothing tracker-bound leaves from Pulsarr's own network.
-- **Before every run**, the public IP seen from inside the VPN container is compared with Pulsarr's own public IP. The run proceeds only when both are known and they differ. If the VPN container is unreachable, has no connectivity, or shows the same address as the host, the run is refused before any tracker is contacted. Both addresses are shown on the Config tab.
+Sources are lists of trackers. Pulsarr reads plain list URLs, every list in a GitHub repo, and trackers it finds on a web page:
 
-Source lists (GitHub, list URLs, scraped pages) and qBittorrent are not trackers and are reached directly.
+![The Sources page, with list URLs, GitHub repositories and website scrapes](docs/screenshots/sources.png)
 
-> The Docker socket mount (`/var/run/docker.sock`) is what lets Pulsarr start those worker containers. It is only needed in VPN mode. Anyone who can reach Pulsarr's port can drive it, so keep the port on your LAN and consider setting `PULSARR_API_KEY`.
+## Install
 
----
+You need [Docker](https://docs.docker.com/get-started/get-docker/) and a running qBittorrent with its Web UI turned on (Tools › Options › Web UI).
 
-## What "best" means
+1. Make a new folder for Pulsarr.
+2. Save [this file](https://raw.githubusercontent.com/o51r15/Pulsarr/HEAD/docker-compose.sample.yml) in it, with the name `docker-compose.yml`.
+3. Make a text file called `.env` next to it, with qBittorrent's address and sign-in:
 
-Each run, every candidate tracker gets one probe:
+   ```
+   QBT_URL=http://192.168.1.50:8080
+   QBT_USER=admin
+   QBT_PASS=yourpassword
+   ```
 
-1. **Is it alive, and how fast?** A real protocol exchange, timed. HTTP trackers must answer with a tracker response; a web page or an error code is "down".
-2. **Is it open?** Many listed trackers only serve torrents they already know. Pulsarr sends a harmless "stopped" announce for a random torrent to find out.
-3. **Does it have your torrents?** Pulsarr asks the tracker (a *scrape*) how many seeders it has for a sample of torrents.
+   Use the address of the computer qBittorrent runs on, not `localhost`.
 
-The live trackers are then scored 0-100:
+4. Open a terminal in that folder and run:
 
-| Component | Weight | Meaning |
-|---|---|---|
-| Coverage | 35 | Share of the sampled torrents this tracker has seeders for, relative to the best tracker |
-| Stability | 25 | Recent uptime (newest results count most), less a penalty for flapping |
-| qBittorrent feedback | 15 | Share of your active torrents on which qBittorrent reports this tracker as working |
-| Latency | 10 | Reply time |
-| Reputation | 10 | How many of your source lists carry it |
-| Protocol | 5 | UDP is lighter for both sides (optional) |
+   ```bash
+   docker compose up -d
+   ```
 
-A component with no data for a tracker is left out and the rest are rescaled, so a new tracker is not punished for having no history with you. The exception is coverage: a tracker that will not answer scrapes is assumed to be half as good as the typical tracker, so it cannot outrank one that is proven to carry your torrents.
+5. Open **http://localhost:7374** in your browser. If Pulsarr runs on another computer, use that computer's address instead of `localhost`.
 
-Selection then takes the top trackers, subject to:
+Press **Run Now** on the Execution tab. The first run takes under a minute, and the Stats tab then shows what was picked and why.
 
-- blacklisted hosts are excluded (ngosang's public blacklist by default);
-- closed trackers that have none of your torrents are excluded;
-- your minimum score and maximum latency, if set;
-- **diversity**: one tracker per operator (same /24 network or same base domain) before a second from the same operator, so twenty slots are twenty different servers;
-- if fewer than *Keep Current List Below* qualify (for example on a bad network night), qBittorrent's existing list is left alone.
-
-### The coverage sample
-
-By default the sample is up to 60 of your **public** torrents in qBittorrent (unfinished ones first). Private torrents are never included. In VPN mode the hashes are only ever sent through the VPN. On the Config tab you can instead supply your own list of hashes or magnet links, or turn coverage off.
-
----
-
-## What gets changed in qBittorrent
-
-- The **"Automatically add these trackers to new downloads"** list is replaced with the selected trackers. Torrents added afterwards get them.
-- **Existing torrents** (Config tab, *Existing Torrents*): by default the selected trackers are also added to public torrents that are *stalled* (downloading with no peers). You can widen that to all public torrents or turn it off.
-- **Private torrents are never modified.** A torrent is only touched when qBittorrent explicitly reports it as not private.
-
-Pulsarr only adds trackers to existing torrents; it does not remove any.
-
----
-
-## Environment Variables
-
-| Variable | Required | Description |
-|---|---|---|
-| `QBT_URL` | Yes | qBittorrent Web UI URL, e.g. `http://192.168.1.x:8080` |
-| `QBT_USER` | Yes | qBittorrent username |
-| `QBT_PASS` | Yes | qBittorrent password |
-| `VPN_CONTAINER` | No | Name of your VPN container (e.g. `gluetun`). Routes all tracker traffic through it. |
-| `TZ` | No | Time zone for schedules, e.g. `America/New_York`. Defaults to UTC. |
-| `PULSARR_API_KEY` | No | When set, the GUI and API require this key (`X-Api-Key` header, or entered once in the browser). |
-| `PULSARR_IMAGE` | No | Image used for the worker containers in VPN mode. Defaults to the image Pulsarr itself is running. |
-| `GITHUB_TOKEN` | No | GitHub personal access token. Raises the API rate limit for source discovery. |
-| `NTFY_URL` | No | Full ntfy topic URL, e.g. `https://ntfy.sh/my-topic`. |
-| `NTFY_TOKEN` | No | Access token for a protected ntfy topic. |
-| `PUSHOVER_USER` / `PUSHOVER_TOKEN` | No | Pushover credentials. |
-| `WEBHOOK_URL` | No | A URL to POST a JSON payload to on run completion. |
-| `OLLAMA_URL` / `OLLAMA_MODEL` | No | An Ollama instance and model, e.g. `http://192.168.1.x:11434` and `gemma4:latest`. Adds a model's opinion when you preview a new source in Discovery. Not used for tracker scoring. |
-
-Everything else (limits, coverage, sources, notification toggles, proxy) is set on the Config tab and stored in the data volume.
-
----
-
-## Tabs
-
-| Tab | What it does |
-|---|---|
-| **Execution** | Run Now / Abort, live log, run history |
-| **Config** | Connection mode and VPN status, injection rules, environment status |
-| **Sources** | Tracker source lists (URLs, GitHub repos, website scrapes, manual entries) |
-| **Stats** | Per-tracker score, coverage, uptime, latency; which trackers are injected and why others are not |
-| **Discovery** | Find new tracker sources, preview their quality, approve or dismiss |
-| **Scheduler** | Automatic runs (daily, weekly, hourly, or a fixed interval) |
-
-Only one run happens at a time. A run that came due while Pulsarr was stopped fires once when it starts again.
-
----
-
-## Connection Modes
-
-| Mode | How to use | UDP trackers |
-|---|---|---|
-| **Direct** | Default | Probed |
-| **VPN container** | Set `VPN_CONTAINER` | Probed, through the VPN |
-| **SOCKS5 / HTTP proxy** | Config tab | Skipped (proxies cannot carry UDP); nothing is resolved or connected outside the proxy |
-
----
-
-## Data and Persistence
-
-```
-data/
-├── config.json               Settings (editable from the GUI)
-├── pulsarr.db                Sources, schedules, run log, per-tracker history, sleep state, scores
-└── tracker-source-cache.json GitHub SHA cache (avoids redundant API calls)
-```
-
-Back this directory up to keep your sources and history.
-
-**Upgrading from 2.x:** on first start the old JSON files (`tracker-sources.json`, `schedules.json`, `tracker-history.json`, `tracker-sleep.json`, `tracker-scores.json`) are imported into `pulsarr.db` and renamed to `*.imported`. Nothing is deleted. Schedule times were UTC in 2.x; they now follow `TZ` (still UTC if you do not set it).
-
----
-
-## Development
+On a Linux server, steps 1 and 2 are:
 
 ```bash
-pip install -r requirements.txt -r requirements-dev.txt
-pytest
-PULSARR_DATA_DIR=./data uvicorn app.main:app --port 7374
+mkdir pulsarr && cd pulsarr
+curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/o51r15/Pulsarr/HEAD/docker-compose.sample.yml
 ```
+
+### Using a VPN container
+
+If qBittorrent runs behind a VPN container such as Gluetun, add one line to `.env`:
+
+```
+VPN_CONTAINER=gluetun
+```
+
+That's the name of the running VPN container. From then on every connection to a tracker is made from inside that container's network, and before every run Pulsarr compares the VPN's public address with its own. If it can't prove they're different, it doesn't run. [VPN Setup](https://github.com/o51r15/Pulsarr/wiki/VPN-Setup) on the wiki has the details.
+
+`QBT_URL` stays the address qBittorrent has on your network. Pulsarr doesn't join the VPN itself.
+
+### Other choices
+
+More lines you can put in `.env`:
+
+```
+TZ=America/New_York
+PORT=7374
+PULSARR_API_KEY=pick-something-long
+```
+
+`TZ` is your [time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), so that a schedule for 03:00 means 3 in the morning where you are. Run `docker compose up -d` again afterwards.
+
+### Updating
+
+In the same folder:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+Coming from version 2? Your sources, schedules and history are brought over the first time version 3 starts. [Upgrading from 2.x](https://github.com/o51r15/Pulsarr/wiki/Upgrading-from-2.x) has the details.
+
+### If it doesn't start
+
+`docker compose logs pulsarr` shows what's wrong. If something else already uses port 7374, set another `PORT`. If a run stops right away, its log on the Execution tab says why: most often it can't sign in to qBittorrent, or the VPN check didn't pass.
+
+## How the best trackers are chosen
+
+Every live tracker gets points for six things:
+
+| What                 | Points | What it means                                                                        |
+| -------------------- | ------ | ------------------------------------------------------------------------------------ |
+| Coverage             | 35     | How many of a sample of your torrents it has seeders for, next to the best tracker   |
+| Stability            | 25     | How reliably it has answered lately, less a penalty for going up and down            |
+| qBittorrent feedback | 15     | On how many of your active torrents qBittorrent says it's working                    |
+| Latency              | 10     | How fast it answers                                                                  |
+| Reputation           | 10     | How many of your source lists carry it                                               |
+| Protocol             | 5      | UDP is lighter for you and for the tracker                                           |
+
+Then the list is filled from the top, skipping blacklisted trackers, trackers that refuse torrents they don't know, and second addresses of an operator that's already in. [How Scoring Works](https://github.com/o51r15/Pulsarr/wiki/How-Scoring-Works) explains each part, and the rules you can set.
+
+## Configuration
+
+Most settings are in the app, on the Config tab. The rest are environment variables, which go in `.env`. Only the first three are needed:
+
+| Variable                           | Default | What it does                                                                                       |
+| ---------------------------------- | ------- | -------------------------------------------------------------------------------------------------- |
+| `QBT_URL`                          |         | qBittorrent's Web UI address, for example `http://192.168.1.50:8080`. Required                     |
+| `QBT_USER`, `QBT_PASS`             |         | qBittorrent's username and password. Required                                                      |
+| `VPN_CONTAINER`                    |         | The name of your VPN container. Sends all tracker traffic through it                               |
+| `TZ`                               | `UTC`   | Your time zone, for schedules                                                                      |
+| `PORT`                             | `7374`  | The port the page is on                                                                            |
+| `PULSARR_API_KEY`                  |         | A key that the page and the API then ask for                                                       |
+| `GITHUB_TOKEN`                     |         | A GitHub token. Lets Discovery and GitHub sources make more requests before GitHub slows them down |
+| `NTFY_URL`, `NTFY_TOKEN`           |         | An ntfy topic address such as `https://ntfy.sh/my-topic`, and a token if the topic needs one       |
+| `PUSHOVER_USER`, `PUSHOVER_TOKEN`  |         | Pushover's user key and application token                                                          |
+| `WEBHOOK_URL`                      |         | An address that gets a JSON message when a run ends                                                |
+| `OLLAMA_URL`, `OLLAMA_MODEL`       |         | An [Ollama](https://ollama.com) server and model, for a second opinion on new sources in Discovery |
+| `PULSARR_IMAGE`                    |         | The image for the VPN-side helper container, if it shouldn't be the one Pulsarr runs                |
+
+Leaving one empty is the same as leaving it out.
+
+[Configuration](https://github.com/o51r15/Pulsarr/wiki/Configuration) on the wiki covers the settings in the app.
+
+## What it changes in qBittorrent
+
+- The list under Options › BitTorrent › **Automatically add these trackers to new downloads** is replaced with the chosen trackers.
+- Public torrents that are stalled, meaning downloading with no peers, get the chosen trackers added. You can widen that to all public torrents or turn it off.
+- Private torrents are never changed, and they're never used in the coverage sample.
+
+Pulsarr only adds trackers to torrents. It doesn't remove any.
+
+## Documentation
+
+- **[Installation](https://github.com/o51r15/Pulsarr/wiki/Installation)** and **[VPN Setup](https://github.com/o51r15/Pulsarr/wiki/VPN-Setup)**
+- **[How Scoring Works](https://github.com/o51r15/Pulsarr/wiki/How-Scoring-Works)**: the probe, the score and how the list is filled
+- **[Configuration](https://github.com/o51r15/Pulsarr/wiki/Configuration)**: every setting on the Config tab
+- **[Sources](https://github.com/o51r15/Pulsarr/wiki/Sources)** and **[Discovery](https://github.com/o51r15/Pulsarr/wiki/Discovery)**: where trackers come from
+- **[FAQ](https://github.com/o51r15/Pulsarr/wiki/FAQ)**
+- **[Roadmap](https://github.com/o51r15/Pulsarr/wiki/Roadmap)**: what's planned next, and known gaps
+
+The [wiki](https://github.com/o51r15/Pulsarr/wiki) has the rest, including the scheduler, notifications, backups and the API.
+
+## Requirements
+
+- Docker with Docker Compose, on a 64-bit PC, server or NAS
+- qBittorrent with the Web UI on. Pulsarr is tested with qBittorrent 5.0. On a version that doesn't say whether a torrent is private, Pulsarr still sets the default tracker list, but leaves existing torrents alone and doesn't sample your library
+- Very little memory: under 200 MB
+
+## Help and bug reports
+
+- Something broken, or an idea? [Open an issue](https://github.com/o51r15/Pulsarr/issues). The run log from the Execution tab helps a lot.
+- A security problem? [Report it privately](SECURITY.md), not in an issue.
+- A question? Ask in [Discussions](https://github.com/o51r15/Pulsarr/discussions). The [FAQ](https://github.com/o51r15/Pulsarr/wiki/FAQ) might have it already.
+
+## Related projects
+
+More tools for Plex, Sonarr, Radarr and home servers are on [projects.sickbot.org](https://projects.sickbot.org/).
+
+## License
+
+[MIT](LICENSE).

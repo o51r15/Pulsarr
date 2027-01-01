@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 120" width="520" height="120" role="img" aria-label="Pulsarr">
+  <rect width="520" height="120" rx="14" fill="#0b0f17"/>
+  <rect x="28" y="30" width="60" height="60" rx="10" fill="none" stroke="#00d4ff" stroke-width="4"/>
+  <polyline points="38,62 50,62 56,44 64,80 70,62 80,62" fill="none" stroke="#00d4ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="112" y="76" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="46" font-weight="700" letter-spacing="10" fill="#e8eef7">PULSAR<tspan fill="#00d4ff">R</tspan></text>
+</svg>
