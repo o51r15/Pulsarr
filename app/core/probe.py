@@ -416,6 +416,100 @@ async def probe_all(
     return [results[u] for u in urls]
 
 
+# ---------------------------------------------------------------------------
+# Scrape only (deep scan of stalled torrents)
+# ---------------------------------------------------------------------------
+
+async def _scrape_udp(ip: str, port: int, hashes: list[bytes]) -> list[int] | None:
+    loop = asyncio.get_running_loop()
+    transport = None
+    try:
+        transport, client = await loop.create_datagram_endpoint(_UDPClient, remote_addr=(ip, port))
+        action, payload, _ = await client.request(
+            lambda tid: struct.pack(">QII", UDP_MAGIC, ACTION_CONNECT, tid), UDP_CONNECT_TIMEOUTS
+        )
+        if action != ACTION_CONNECT or len(payload) < 8:
+            return None
+        conn_id = payload[:8]
+        action, payload, _ = await client.request(
+            lambda tid: conn_id + struct.pack(">II", ACTION_SCRAPE, tid) + b"".join(hashes),
+            (UDP_FOLLOWUP_TIMEOUT,),
+        )
+        if action != ACTION_SCRAPE or len(payload) < 12 * len(hashes):
+            return None
+        return [struct.unpack(">I", payload[i * 12:i * 12 + 4])[0] for i in range(len(hashes))]
+    except (asyncio.TimeoutError, OSError):
+        return None
+    finally:
+        if transport:
+            transport.close()
+
+
+async def _scrape_http(session: aiohttp.ClientSession, url: str, hashes: list[bytes], proxy: str | None) -> list[int] | None:
+    scrape = _scrape_url(url)
+    if not scrape:
+        return None
+    found: dict[bytes, int] = {}
+    for start in range(0, len(hashes), HTTP_SCRAPE_HASHES):
+        asked = hashes[start:start + HTTP_SCRAPE_HASHES]
+        q = "&".join(f"info_hash={quote_from_bytes(h, safe='')}" for h in asked)
+        try:
+            data = await _get_bencoded(session, _with_query(scrape, q), HTTP_SCRAPE_TIMEOUT, proxy)
+        except Exception:
+            return None
+        files = data.get(b"files")
+        if not isinstance(files, dict):
+            return None
+        for h in asked:
+            entry = files.get(h)
+            seeders = entry.get(b"complete", 0) if isinstance(entry, dict) else 0
+            found[h] = seeders if isinstance(seeders, int) and seeders > 0 else 0
+    return [found.get(h, 0) for h in hashes]
+
+
+async def scrape_all(
+    urls: list[str],
+    hashes: list[bytes],
+    proxy_url: str | None = None,
+) -> dict[str, list[int] | None]:
+    """
+    Asks every tracker how many seeders it has for each hash. Returns, per URL,
+    the seeder counts in the order of `hashes`, or None when the tracker gave
+    no usable scrape answer. Same network rules as probe_all.
+    """
+    hashes = [h for h in hashes if len(h) == 20][:MAX_SCRAPE_HASHES]
+    out: dict[str, list[int] | None] = {u: None for u in urls}
+    if not hashes:
+        return out
+    parsed = {u: urlsplit(u) for u in urls}
+    udp = [u for u in urls if parsed[u].scheme == "udp" and not proxy_url]
+    web = [u for u in urls if parsed[u].scheme in ("http", "https")]
+    ips = await _resolve_all({parsed[u].hostname or "" for u in udp})
+    sem = asyncio.Semaphore(MAX_CONCURRENCY)
+    http_proxy = proxy_url if proxy_url and proxy_url.startswith("http") else None
+
+    async def guarded(url: str, coro) -> tuple[str, list[int] | None]:
+        async with sem:
+            try:
+                return url, await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("scrape error for %s: %r", url, exc)
+                return url, None
+
+    async with aiohttp.ClientSession(connector=_build_connector(proxy_url)) as session:
+        tasks = []
+        for u in udp:
+            ip = ips.get(parsed[u].hostname or "")
+            if ip and parsed[u].port:
+                tasks.append(guarded(u, _scrape_udp(ip, parsed[u].port, hashes)))
+        tasks += [guarded(u, _scrape_http(session, u, hashes, http_proxy)) for u in web]
+        for url, counts in await asyncio.gather(*tasks):
+            out[url] = counts
+    return out
+
+
 def to_json(results: list[ProbeResult]) -> list[dict]:
     return [asdict(r) for r in results]
 

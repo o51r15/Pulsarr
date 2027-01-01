@@ -15,8 +15,9 @@ KNOWN = {H1: 12, H2: 3}                 # hash -> seeders on the "good" trackers
 class UDPTracker(asyncio.DatagramProtocol):
     """BEP 15 tracker. Behaviour switches: closed (announce refused), scrape (answers scrapes), drop (first N packets lost)."""
 
-    def __init__(self, closed=False, scrape=True, drop=0, silent=False):
+    def __init__(self, closed=False, scrape=True, drop=0, silent=False, known=None):
         self.closed, self.scrape, self.drop, self.silent = closed, scrape, drop, silent
+        self.known = KNOWN if known is None else known
         self.seen = []
 
     def connection_made(self, transport):
@@ -41,7 +42,7 @@ class UDPTracker(asyncio.DatagramProtocol):
             if not self.scrape:
                 return
             body = data[16:]
-            out = b"".join(struct.pack(">III", KNOWN.get(body[i:i + 20], 0), 0, 0) for i in range(0, len(body), 20))
+            out = b"".join(struct.pack(">III", self.known.get(body[i:i + 20], 0), 0, 0) for i in range(0, len(body), 20))
             self.transport.sendto(struct.pack(">II", 2, tid) + out, addr)
         elif action == probe.ACTION_ANNOUNCE:
             assert len(data) == 98, "announce packet must be 98 bytes"

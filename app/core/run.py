@@ -8,7 +8,9 @@ run.py — Full TrackerPing pipeline orchestration
   4. probe                     (liveness, latency, openness, coverage — one pass)
   5. record history, update sleep state
   6. score and select          (injection rules + operator diversity)
-  7. inject                    (qBittorrent's default list; stalled public torrents)
+  7. inject                    (qBittorrent's default list)
+  8. existing torrents         (stalled public torrents: best list, then a deep scan
+                                of the torrent's own hash once it has been stalled long enough)
 
 Network rule: when VPN_CONTAINER is set, every packet addressed to a tracker
 is sent from inside the VPN container's network namespace, and the VPN IP is
@@ -28,7 +30,7 @@ from typing import Awaitable, Callable
 
 import aiohttp
 
-from . import collect, history, probe, qbt, scoring, sleep
+from . import collect, existing, history, probe, qbt, scoring, sleep
 from . import sources as sources_module
 from .. import docker_util, network
 from ..config import DATA_DIR, AppConfig, Env, redact_proxy_url
@@ -69,6 +71,26 @@ async def _probe(
     if {r.url for r in results} != set(urls):
         raise docker_util.WorkerError("probe worker returned results for a different set of trackers")
     return results
+
+
+async def _scrape(
+    urls: list[str], hashes: list[bytes], *, vpn_container: str, image: str, proxy_url: str | None,
+) -> dict[str, list[int] | None]:
+    """Scrape-only pass, under the same network rule as _probe."""
+    if not vpn_container:
+        return await probe.scrape_all(urls, hashes, proxy_url=proxy_url)
+    out = await docker_util.run_in_vpn(
+        vpn_container, ["python3", "-m", "app.probe_worker"], image=image,
+        stdin=json.dumps({"mode": "scrape", "urls": urls, "hashes": [h.hex() for h in hashes]}),
+        timeout=probe.worst_case_seconds(len(urls)),
+    )
+    try:
+        data = json.loads(out)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except ValueError as exc:
+        raise docker_util.WorkerError(f"scrape worker returned unreadable output: {exc}") from exc
+    return {u: (c if isinstance(c, list) else None) for u, c in data.items() if u in set(urls)}
 
 
 async def run_trackerping(
@@ -299,10 +321,53 @@ async def run_trackerping(
             except (qbt.QbtConnectionError, ValueError) as exc:
                 await log(f"Verification skipped: {exc}", "warn")
 
+            # --------------------------------------------------------------
+            # 8. Existing torrents
+            # --------------------------------------------------------------
             if config.inject_existing != "off":
-                changed, added = await qbt.inject_existing(client, torrents, selected, config.inject_existing)
+                since = await asyncio.to_thread(existing.update_stalled, torrents)
+                due = existing.deep_candidates(torrents, since, config.deep_scan_hours, probe.MAX_SCRAPE_HASHES)
+                deep: dict[str, list[str]] = {}
+                if due:
+                    # Trackers that ignored the coverage scrape will ignore this one too.
+                    live = sorted(r.url for r in up if r.sampled or not hashes)
+                    await log(
+                        f"Deep scan: {len(due)} public torrent(s) stalled for more than "
+                        f"{config.deep_scan_hours:g} h. Checking each on {len(live)} live tracker(s)...",
+                        "step",
+                    )
+                    try:
+                        counts = await _scrape(
+                            live, [bytes.fromhex(t["infohash_v1"]) for t in due],
+                            vpn_container=vpn_container, image=image,
+                            proxy_url=config.proxy_url if proxy_mode else None,
+                        )
+                    except docker_util.WorkerError as exc:
+                        counts = None
+                        await log(f"Deep scan failed ({exc}). Those torrents are left as they are this run.", "warn")
+                    if counts is not None:
+                        rank = {s.url: i for i, s in enumerate(scores)}
+                        for i, t in enumerate(due):
+                            deep[t["hash"]] = existing.match_trackers(counts, i, config.max_trackers, blacklist, rank)
+                    else:
+                        deep = {t["hash"]: [] for t in due}
+                result = await existing.apply(client, torrents, selected, config.inject_existing, deep)
                 scope = "stalled public torrent(s)" if config.inject_existing == "stalled" else "public torrent(s)"
-                await log(f"Existing torrents: added {added} tracker entries across {changed} {scope}.", "info")
+                await log(
+                    f"Existing torrents: {result.torrents_changed} {scope} changed "
+                    f"(+{result.added} / -{result.removed} tracker entries).",
+                    "info",
+                )
+                if due:
+                    await log(
+                        f"Deep scan: {result.deep_matched} torrent(s) now carry only trackers that have seeders for them; "
+                        f"{result.deep_unmatched} had no seeders on any tracker and were left as they are.",
+                        "info",
+                    )
+                for line in result.details[:25]:
+                    await log(f"  {line}", "info")
+                if result.errors:
+                    await log(f"{result.errors} torrent(s) could not be updated (qBittorrent error).", "warn")
 
     except (qbt.QbtAuthError, qbt.QbtConnectionError) as exc:
         return await fail(str(exc))

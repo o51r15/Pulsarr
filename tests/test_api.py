@@ -236,6 +236,28 @@ def test_vpn_mode_never_probes_in_process(monkeypatch):
     assert calls == {"container": "gluetun", "command": ["python3", "-m", "app.probe_worker"], "image": "img"}
 
 
+def test_vpn_mode_deep_scan_goes_through_the_worker(monkeypatch):
+    """The deep scan talks to trackers too: in VPN mode it must use the worker container as well."""
+    calls = {}
+
+    async def must_not_run(*a, **k):
+        raise AssertionError("scraped from Pulsarr's own network in VPN mode")
+
+    async def fake_run_in_vpn(container, command, *, image, stdin=None, timeout=120):
+        import json as _json
+        calls["container"], calls["command"] = container, command
+        calls["request"] = _json.loads(stdin)
+        return _json.dumps({"udp://a.example:1/announce": [4], "http://b.example/announce": None, "udp://stray.example:1/x": [9]})
+
+    monkeypatch.setattr(run_module.probe, "scrape_all", must_not_run)
+    monkeypatch.setattr(run_module.docker_util, "run_in_vpn", fake_run_in_vpn)
+    urls = ["udp://a.example:1/announce", "http://b.example/announce"]
+    counts = asyncio.run(run_module._scrape(urls, [b"\x07" * 20], vpn_container="gluetun", image="img", proxy_url=None))
+    assert counts == {"udp://a.example:1/announce": [4], "http://b.example/announce": None}      # nothing we did not ask for
+    assert calls["container"] == "gluetun" and calls["command"] == ["python3", "-m", "app.probe_worker"]
+    assert calls["request"] == {"mode": "scrape", "urls": urls, "hashes": ["07" * 20]}
+
+
 # --- API key ---------------------------------------------------------------
 
 def test_api_key_gate(client, monkeypatch):
