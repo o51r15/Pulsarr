@@ -147,3 +147,25 @@ def test_legacy_json_import(tmp_path):
     assert (tmp_path / "tracker-scores.json").exists()
     (tmp_path / "tracker-scores.json").unlink()
     assert legacy_import.run(tmp_path) == []
+
+
+def test_tracker_stats():
+    t = time.time()
+    history.mark_seen({A: 3, B: 1})
+    # A: up in all 4 runs, scraped twice. B: down, up, down, up (oldest -> newest) = flapping.
+    for i, (b_up, sampled, covered) in enumerate([(False, 0, 0), (True, 10, 5), (False, 0, 0), (True, 10, 9)]):
+        history.record_run([
+            {"url": A, "status": "UP", "latency_ms": 40 + i, "open": True, "sampled": sampled, "covered": covered, "ip": "10.0.0.1"},
+            {"url": B, "status": "UP" if b_up else "DOWN", "latency_ms": 100 if b_up else None, "open": None},
+        ], now=t - (3 - i) * 3600)
+    st = history.tracker_stats()
+    a, b = st[A], st[B]
+    assert (a["runs"], a["uptime_pct"], a["stability"], a["flap_rate"], a["consec_fails"]) == (4, 100.0, 1.0, 0.0, 0)
+    assert a["coverage"] == (0.9 + 0.5) / 2 and a["open"] is True and a["sources"] == 3 and a["ip"] == "10.0.0.1"
+    assert round(a["avg_latency_ms"]) == 42
+    assert b["uptime_pct"] == 50.0 and b["flap_rate"] == 1.0 and b["last_up"] is True
+    assert 0.5 < b["stability"] < 0.6            # newest result (up) weighs most
+    assert b["coverage"] is None and b["open"] is None
+    # one more failure: consecutive-failure count restarts from the newest result
+    history.record_run([{"url": B, "status": "DOWN", "latency_ms": None}])
+    assert history.tracker_stats()[B]["consec_fails"] == 1

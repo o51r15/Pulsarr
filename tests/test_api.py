@@ -154,6 +154,25 @@ def test_proxy_credentials_are_masked_and_survive_a_save(client):
     assert app.state.config.proxy_url == ""
 
 
+def test_tracker_stats_endpoint(client):
+    from app.core import history, scoring, sleep
+    from app.core.probe import ProbeResult
+    a, b = "udp://a.example:1/announce", "udp://b.example:1/announce"
+    history.mark_seen({a, b})
+    history.record_run([{"url": a, "status": "UP", "latency_ms": 30, "open": True, "sampled": 4, "covered": 3},
+                        {"url": b, "status": "DOWN", "latency_ms": None}])
+    sleep.apply_results({b}, set())
+    sleep.apply_results({b}, set())
+    scores = scoring.compute_scores([ProbeResult(a, True, latency_ms=30, open=True)], history.tracker_stats(), {})
+    scoring.save_injected(scoring.select(scores, 5))
+    scoring.save_scores(scores)
+    data = client.get("/api/tracker-stats").json()
+    rows = {t["url"]: t for t in data["trackers"]}
+    assert data["injected"] == [a] and data["meta"]["total_runs"] == 1
+    assert rows[a]["selected"] is True and rows[a]["coverage_pct"] == 75.0 and rows[a]["score"] > 0
+    assert rows[b]["state"] == "sleep" and rows[b]["up"] is False and rows[b]["failures"] == 2
+
+
 # --- VPN gate --------------------------------------------------------------
 
 class _Env:

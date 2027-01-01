@@ -1,12 +1,22 @@
 {
   "history_days": 7,
-  "latency_timeout_ms": 3000,
   "max_trackers": 20,
+  "min_score": 0,
+  "max_latency_ms": 0,
+  "min_inject": 5,
+  "coverage_mode": "library",
+  "coverage_hashes": [],
+  "prefer_udp": true,
+  "inject_existing": "stalled",
   "proxy_url": "",
   "connection_mode": "direct",
   "pushover_notify": false,
+  "ntfy_notify": false,
   "webhook_notify": false,
   "tracker_urls": [
     "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt"
+  ],
+  "blacklist_urls": [
+    "https://raw.githubusercontent.com/ngosang/trackerslist/master/blacklist.txt"
   ]
 }

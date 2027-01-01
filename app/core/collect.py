@@ -2,7 +2,7 @@
 collect.py — Source collection pipeline
 
 Gathers tracker URLs from all configured sources:
-  - Raw .txt list URLs (tracker_urls.txt)
+  - Raw .txt list URLs (AppConfig.tracker_urls)
   - GitHub repos (crawled for .txt files, cached by commit SHA)
   - Website scrapes (regex extraction)
   - Manual entries

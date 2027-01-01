@@ -1,7 +1,7 @@
-fastapi>=0.111.0
-uvicorn[standard]>=0.29.0
-aiohttp>=3.9.5
-aiohttp-socks>=0.9.0
-tzdata>=2024.1
-pydantic>=2.7.0
-pydantic-settings>=2.2.0
+fastapi==0.170.9
+uvicorn[standard]==0.55.0
+aiohttp==3.14.5
+aiohttp-socks==0.12.0
+pydantic==2.13.5
+pydantic-settings==2.16.4
+tzdata>=2025.1

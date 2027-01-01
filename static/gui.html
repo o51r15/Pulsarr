@@ -135,6 +135,8 @@
     .page{display:none;flex-direction:column;gap:20px;}
     .page.active{display:flex;}
     .toggle-row{display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;padding:6px 0;}
+    .toggle-row{text-transform:none;letter-spacing:0;color:var(--text);font-weight:400;}
+    input[type=checkbox]{width:auto;flex:none;padding:0;accent-color:var(--accent);}
     .sched-card{display:flex;align-items:center;gap:14px;padding:14px 18px;background:var(--surface);border:1px solid var(--border);border-radius:6px;margin-bottom:8px;flex-wrap:wrap;}
     .sched-name{font-weight:600;flex:1;min-width:120px;}
     .sched-meta{font-family:var(--mono);font-size:11px;color:var(--muted);}
@@ -223,7 +225,7 @@
             <div class="panel-header"><div class="panel-title">Connection Mode</div></div>
             <div class="panel-body">
                 <div id="connModeVpnBanner" style="display:none;padding:14px 16px;background:rgba(0,230,118,.06);border:1px solid rgba(0,230,118,.2);border-radius:6px;font-size:13px;color:var(--success);margin-bottom:14px">
-                    <strong>VPN Container Active.</strong> Pings are routed through the configured VPN container. qBittorrent is reached directly on your local network.
+                    <strong>VPN Container Active.</strong> Every connection to a tracker is made from inside the configured VPN container, and the two addresses below are compared before every run. qBittorrent is reached directly on your local network.
                     <div style="margin-top:10px;display:flex;gap:24px;flex-wrap:wrap">
                         <div><div style="font-size:9px;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted)">Unprotected IP</div><div id="hostIpDisplay" style="font-family:var(--mono);font-size:13px;color:var(--text)">-</div></div>
                         <div><div style="font-size:9px;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted)">Protected IP (VPN)</div><div id="vpnIpDisplay" style="font-family:var(--mono);font-size:13px;color:var(--accent)">-</div></div>
@@ -252,10 +254,30 @@
             <div class="panel-header"><div class="panel-title">Settings</div><button class="btn btn-primary btn-sm" onclick="saveConfig()">Save</button></div>
             <div class="panel-body">
                 <div class="form-grid">
+                    <div class="field"><label>Max Trackers to Inject</label><input type="number" id="cfgMaxTrackers" min="1" max="500"><div style="font-size:10px;color:var(--muted);margin-top:4px">The best N trackers by score are set in qBittorrent.</div></div>
                     <div class="field"><label>History Retention (days)</label><input type="number" id="cfgHistoryDays" min="1" max="90"></div>
-                    <div class="field"><label>Latency Timeout (ms)</label><input type="number" id="cfgLatencyTimeout" min="500" max="30000"></div>
-                    <div class="field"><label>Max Trackers to Import</label><input type="number" id="cfgMaxTrackers" min="1" max="500"><div style="font-size:10px;color:var(--muted);margin-top:4px">Top N trackers by latency sent to qBittorrent. Default: 20.</div></div>
+                    <div class="field"><label>Minimum Score (0-100)</label><input type="number" id="cfgMinScore" min="0" max="100"><div style="font-size:10px;color:var(--muted);margin-top:4px">Trackers scoring lower are never injected. 0 = no minimum.</div></div>
+                    <div class="field"><label>Maximum Latency (ms)</label><input type="number" id="cfgMaxLatency" min="0" max="30000"><div style="font-size:10px;color:var(--muted);margin-top:4px">0 = no limit.</div></div>
+                    <div class="field"><label>Keep Current List Below</label><input type="number" id="cfgMinInject" min="0" max="500"><div style="font-size:10px;color:var(--muted);margin-top:4px">If fewer trackers than this qualify, qBittorrent's list is left as it is.</div></div>
+                    <div class="field"><label>Coverage Sample</label>
+                        <select id="cfgCoverageMode" onchange="onCoverageModeChange()">
+                            <option value="library">My public torrents in qBittorrent</option>
+                            <option value="custom">Hashes I list below</option>
+                            <option value="off">Off (do not measure coverage)</option>
+                        </select>
+                        <div style="font-size:10px;color:var(--muted);margin-top:4px">Trackers are asked which of these torrents they have seeders for. Private torrents are never included.</div>
+                    </div>
+                    <div class="field"><label>Existing Torrents</label>
+                        <select id="cfgInjectExisting">
+                            <option value="stalled">Add trackers to stalled public torrents</option>
+                            <option value="all">Add trackers to all public torrents</option>
+                            <option value="off">New torrents only</option>
+                        </select>
+                    </div>
                 </div>
+                <div class="field" id="coverageHashesField" style="display:none;margin-top:12px"><label>Coverage Hashes (one info-hash or magnet link per line)</label><textarea id="cfgCoverageHashes" placeholder="0123456789abcdef0123456789abcdef01234567"></textarea></div>
+                <label class="toggle-row"><input type="checkbox" id="cfgPreferUdp"> Prefer UDP trackers when scores are close</label>
+                <label class="toggle-row"><input type="checkbox" id="cfgNtfyNotify"> Notify via ntfy on run completion</label>
                 <label class="toggle-row"><input type="checkbox" id="cfgPushoverNotify"> Notify via Pushover on run completion</label>
                 <label class="toggle-row"><input type="checkbox" id="cfgWebhookNotify"> Notify via Webhook on run completion</label>
             </div>
@@ -318,6 +340,10 @@
                 <div class="panel" id="discLogPanel" style="display:none;margin-top:4px"><div class="panel-body" style="padding:0"><div class="log-wrap" id="discLog" style="height:200px"></div></div></div>
             </div>
         </div>
+        <div class="panel" id="previewPanel" style="display:none">
+            <div class="panel-header"><div class="panel-title">Preview</div><button class="btn btn-ghost btn-sm" onclick="document.getElementById('previewPanel').style.display='none'">Close</button></div>
+            <div class="panel-body" id="previewBody"></div>
+        </div>
         <div class="panel">
             <div class="panel-header"><div class="panel-title">Candidates <span id="candCount" style="font-weight:400;color:var(--muted)"></span></div><button class="btn btn-ghost btn-sm" onclick="loadDiscoverySources()">Refresh</button></div>
             <div class="panel-body" id="candidateList"><div class="log-empty">No candidates pending.</div></div>
@@ -350,6 +376,7 @@
                             <option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option>
                         </select>
                     </div>
+                    <div class="field" id="schedMinuteField" style="display:none"><label>Minute past the hour</label><input type="number" id="newSchedMinute" min="0" max="59" value="0"></div>
                     <div class="field" id="schedIntervalField" style="display:none"><label>Interval (minutes)</label><input type="number" id="newSchedInterval" min="5" value="60"></div>
                 </div>
                 <button class="btn btn-primary" style="margin-top:14px" onclick="addSchedule()">Add Schedule</button>
@@ -366,6 +393,28 @@
 
 <script>
     const BRIDGE = window.location.origin;
+
+    // With PULSARR_API_KEY set the API answers 401 until the key is supplied once;
+    // /api/auth then stores it in an HttpOnly cookie for this browser.
+    const rawFetch = window.fetch.bind(window);
+    let authPrompt = null;
+    window.fetch = async (input, init) => {
+        const res = await rawFetch(input, init);
+        if (res.status !== 401 || String(input).includes('/api/auth')) return res;
+        if (!authPrompt) {
+            authPrompt = (async () => {
+                for (;;) {
+                    const key = window.prompt('This Pulsarr instance requires an API key:');
+                    if (key === null) return false;
+                    const r = await rawFetch(`${BRIDGE}/api/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
+                    if (r.ok) return true;
+                }
+            })();
+        }
+        const ok = await authPrompt;
+        authPrompt = null;
+        return ok ? rawFetch(input, init) : res;
+    };
     let netInfo = { vpn_detected: false, mode: 'direct' };
     let currentConfig = null;
     let currentEventSource = null;
@@ -548,16 +597,16 @@
 
     function parseProgress(msg) {
         const m = msg.toLowerCase();
-        if (m.includes('collecting trackers'))      setProgress(10, 'Collecting...');
-        if (m.includes('step 1a'))                  setProgress(15, 'Downloading lists...');
-        if (m.includes('step 1b'))                  setProgress(25, 'Fetching GitHub repos...');
-        if (m.includes('step 1c'))                  setProgress(35, 'Scraping websites...');
-        if (m.includes('starting ping tests'))      setProgress(45, 'Pinging trackers...');
-        if (m.includes('passed ping'))               setProgress(65, 'Processing results...');
-        if (m.includes('measuring latency'))         setProgress(70, 'Measuring latency...');
-        if (m.includes('logging into qbittorrent'))  setProgress(85, 'Authenticating...');
-        if (m.includes('injecting'))                 setProgress(90, 'Injecting trackers...');
-        if (m.includes('verifying'))                 setProgress(96, 'Verifying...');
+        if (m.includes('verifying vpn'))              setProgress(5,  'Verifying VPN...');
+        if (m.includes('logging into qbittorrent'))   setProgress(10, 'Connecting to qBittorrent...');
+        if (m.includes('collecting trackers'))        setProgress(15, 'Collecting...');
+        if (m.includes('step 1b'))                    setProgress(20, 'Fetching GitHub repos...');
+        if (m.includes('step 1c'))                    setProgress(25, 'Scraping websites...');
+        if (m.includes('starting probe'))             setProgress(35, 'Probing trackers...');
+        if (m.includes(' up, ') && m.includes('down')) setProgress(75, 'Recording results...');
+        if (m.includes('scored '))                    setProgress(85, 'Scoring...');
+        if (m.includes('injecting'))                  setProgress(92, 'Injecting trackers...');
+        if (m.includes('verifying...'))               setProgress(96, 'Verifying...');
     }
 
     function clearLog() { document.getElementById('logOutput').innerHTML = ''; }
@@ -579,7 +628,15 @@
             currentConfig = await res.json();
 
             document.getElementById('cfgHistoryDays').value     = currentConfig.history_days;
-            document.getElementById('cfgLatencyTimeout').value  = currentConfig.latency_timeout_ms;
+            document.getElementById('cfgMinScore').value        = currentConfig.min_score ?? 0;
+            document.getElementById('cfgMaxLatency').value      = currentConfig.max_latency_ms ?? 0;
+            document.getElementById('cfgMinInject').value       = currentConfig.min_inject ?? 5;
+            document.getElementById('cfgCoverageMode').value    = currentConfig.coverage_mode || 'library';
+            document.getElementById('cfgCoverageHashes').value  = (currentConfig.coverage_hashes || []).join('\n');
+            document.getElementById('cfgInjectExisting').value  = currentConfig.inject_existing || 'stalled';
+            document.getElementById('cfgPreferUdp').checked     = currentConfig.prefer_udp !== false;
+            document.getElementById('cfgNtfyNotify').checked    = !!currentConfig.ntfy_notify;
+            onCoverageModeChange();
             document.getElementById('cfgMaxTrackers').value     = currentConfig.max_trackers ?? 20;
             document.getElementById('cfgPushoverNotify').checked = currentConfig.pushover_notify;
             document.getElementById('cfgWebhookNotify').checked  = currentConfig.webhook_notify;
@@ -587,6 +644,7 @@
             document.getElementById('cfgProxyUrl').value        = currentConfig.proxy_url || '';
 
             renderEnvList();
+            await loadNetworkMode();
             renderConnMode();
             onConnModeChange();
         } catch {}
@@ -594,13 +652,17 @@
 
     function renderEnvList() {
         const items = [
-            { key: 'QBT_URL',         val: currentConfig.qbt_url,        sensitive: false },
-            { key: 'QBT_USER',        val: currentConfig.qbt_user,       sensitive: false },
-            { key: 'QBT_PASS',        val: currentConfig.qbt_pass,       sensitive: true  },
-            { key: 'PUSHOVER_USER',   val: currentConfig.pushover_user,  sensitive: true  },
-            { key: 'PUSHOVER_TOKEN',  val: currentConfig.pushover_token, sensitive: true  },
-            { key: 'GITHUB_TOKEN',    val: currentConfig.github_token,   sensitive: true  },
-            { key: 'WEBHOOK_URL',     val: currentConfig.webhook_url,    sensitive: true  },
+            { key: 'QBT_URL',          val: currentConfig.qbt_url,        sensitive: false },
+            { key: 'QBT_USER',         val: currentConfig.qbt_user,       sensitive: false },
+            { key: 'QBT_PASS',         val: currentConfig.qbt_pass,       sensitive: true  },
+            { key: 'VPN_CONTAINER',    val: currentConfig.vpn_container,  sensitive: false },
+            { key: 'OLLAMA (Discovery)', val: currentConfig.ollama,       sensitive: false },
+            { key: 'GITHUB_TOKEN',     val: currentConfig.github_token,   sensitive: true  },
+            { key: 'NTFY_URL',         val: currentConfig.ntfy_url,       sensitive: true  },
+            { key: 'PUSHOVER_USER',    val: currentConfig.pushover_user,  sensitive: true  },
+            { key: 'PUSHOVER_TOKEN',   val: currentConfig.pushover_token, sensitive: true  },
+            { key: 'WEBHOOK_URL',      val: currentConfig.webhook_url,    sensitive: true  },
+            { key: 'PULSARR_API_KEY',  val: currentConfig.api_key,        sensitive: true  },
         ];
         document.getElementById('envList').innerHTML = items.map(i => {
             const isSet = !!i.val;
@@ -618,8 +680,17 @@
             const warnEl = document.getElementById('vpnMatchWarning');
             if (hostEl) hostEl.textContent = netInfo.host_ip || 'unknown';
             if (vpnEl)  vpnEl.textContent  = netInfo.vpn_ip  || 'unknown';
-            if (warnEl) warnEl.style.display = netInfo.ips_match ? '' : 'none';
+            if (warnEl) {
+                // Shown whenever the last check did not prove the VPN is in the path
+                warnEl.style.display = netInfo.verified ? 'none' : '';
+                warnEl.textContent = `WARNING: ${netInfo.error || 'VPN not verified.'} Runs are refused until the check passes (it is repeated before every run).`;
+            }
         }
+    }
+
+    function onCoverageModeChange() {
+        document.getElementById('coverageHashesField').style.display =
+            document.getElementById('cfgCoverageMode').value === 'custom' ? '' : 'none';
     }
 
     function onConnModeChange() {
@@ -630,15 +701,23 @@
 
     async function saveConfig() {
         if (!currentConfig) return;
+        const num = (id, fallback) => { const v = parseInt(document.getElementById(id).value); return Number.isNaN(v) ? fallback : v; };
         const payload = {
-            history_days:        parseInt(document.getElementById('cfgHistoryDays').value) || 7,
-            latency_timeout_ms:  parseInt(document.getElementById('cfgLatencyTimeout').value) || 3000,
-            max_trackers:        parseInt(document.getElementById('cfgMaxTrackers').value) || 20,
+            ...currentConfig,
+            history_days:        num('cfgHistoryDays', 7),
+            max_trackers:        num('cfgMaxTrackers', 20),
+            min_score:           num('cfgMinScore', 0),
+            max_latency_ms:      num('cfgMaxLatency', 0),
+            min_inject:          num('cfgMinInject', 5),
+            coverage_mode:       document.getElementById('cfgCoverageMode').value,
+            coverage_hashes:     document.getElementById('cfgCoverageHashes').value.split('\n').map(s => s.trim()).filter(Boolean),
+            inject_existing:     document.getElementById('cfgInjectExisting').value,
+            prefer_udp:          document.getElementById('cfgPreferUdp').checked,
             proxy_url:           document.getElementById('cfgProxyUrl').value.trim(),
             connection_mode:     document.getElementById('cfgConnectionMode').value,
             pushover_notify:     document.getElementById('cfgPushoverNotify').checked,
             webhook_notify:      document.getElementById('cfgWebhookNotify').checked,
-            tracker_urls:        currentConfig.tracker_urls,
+            ntfy_notify:         document.getElementById('cfgNtfyNotify').checked,
         };
         try {
             const res = await fetch(`${BRIDGE}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -725,106 +804,89 @@
         const el = document.getElementById('statsContent');
         el.innerHTML = '<div class="log-empty">Loading...</div>';
         try {
-            const [histRes, sleepRes, scoresRes] = await Promise.all([
-                fetch(`${BRIDGE}/api/tracker-history`, { cache: 'no-store' }),
-                fetch(`${BRIDGE}/api/tracker-sleep`, { cache: 'no-store' }),
-                fetch(`${BRIDGE}/api/tracker-scores`, { cache: 'no-store' }),
-            ]);
-            const history = await histRes.json();
-            const sleep = await sleepRes.json();
-            const scores = await scoresRes.json();
-            lastStatsData = { history, sleep, scores };
-            renderStats(history, sleep, scores, el);
+            const res = await fetch(`${BRIDGE}/api/tracker-stats`, { cache: 'no-store' });
+            lastStatsData = await res.json();
+            renderStats(lastStatsData, el);
         } catch { el.innerHTML = '<div class="log-empty">Could not reach bridge.</div>'; }
     }
 
     function setSortBy(mode) {
         statsSortBy = mode;
-        document.querySelectorAll('.stats-sort-btn').forEach(b => b.classList.toggle('active', b.dataset.sort === mode));
-        if (lastStatsData) {
-            const el = document.getElementById('statsContent');
-            renderStats(lastStatsData.history, lastStatsData.sleep, lastStatsData.scores, el);
-        }
+        if (lastStatsData) renderStats(lastStatsData, document.getElementById('statsContent'));
     }
 
-    function renderStats(history, sleepData, scores, container) {
-        // Build score lookup map
-        const scoreMap = {};
-        (scores || []).forEach(s => { scoreMap[s.url] = s; });
-        const aiEnabled = scores && scores.length > 0 && scores[0].ai_enabled;
+    function renderStats(data, container) {
+        const all = data.trackers || [];
+        if (!all.length) { container.innerHTML = '<div class="log-empty">Run TrackerPing first to see stats.</div>'; return; }
 
-        const trackers = history.trackers || {};
-        const entries = Object.entries(trackers).map(([url, t]) => {
-            const runs = t.runs || [];
-            if (!runs.length) return null;
-            const upRuns = runs.filter(r => r.status === 'UP');
-            const uptimePct = Math.round((upRuns.length / runs.length) * 100);
-            const avgLatency = upRuns.length ? Math.round(upRuns.reduce((s, r) => s + (r.latency_ms || 0), 0) / upRuns.length) : null;
-            const currentUp = runs[0].status === 'UP';
-            let consecFails = 0;
-            if (!currentUp) { for (const r of runs) { if (r.status !== 'UP') consecFails++; else break; } }
-            const score = scoreMap[url] ? scoreMap[url].total : null;
-            return { url, currentUp, uptimePct, avgLatency, consecFails, score };
-        }).filter(Boolean);
+        const dormant   = all.filter(t => t.state !== 'active');
+        const activeUp  = all.filter(t => t.state === 'active' && t.up);
+        const attention = all.filter(t => t.state === 'active' && !t.up).sort((a, b) => b.consec_fails - a.consec_fails);
+        const injected  = activeUp.filter(t => t.selected);
 
-        const sleeping    = new Set(Object.keys(sleepData).filter(u => sleepData[u].state === 'sleep'     && sleepData[u].sleep_until && new Date(sleepData[u].sleep_until) > new Date()));
-        const hibernating = new Set(Object.keys(sleepData).filter(u => sleepData[u].state === 'hibernate' && sleepData[u].sleep_until && new Date(sleepData[u].sleep_until) > new Date()));
-        const dormant = new Set([...sleeping, ...hibernating]);
+        const nullsLast = (f) => (a, b) => (f(a) == null) - (f(b) == null) || f(a) - f(b);
+        const sorters = {
+            score:    (a, b) => (b.score ?? -1) - (a.score ?? -1),
+            coverage: (a, b) => (b.coverage_pct ?? -1) - (a.coverage_pct ?? -1),
+            latency:  nullsLast(t => t.avg_latency_ms),
+        };
+        activeUp.sort(sorters[statsSortBy] || sorters.score);
+        injected.sort(sorters.score);
 
-        let activeUp = entries.filter(e => !dormant.has(e.url) && e.currentUp);
-        if (statsSortBy === 'score') {
-            activeUp.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
-        } else {
-            activeUp.sort((a, b) => {
-                if (a.avgLatency == null && b.avgLatency == null) return 0;
-                if (a.avgLatency == null) return 1;
-                if (b.avgLatency == null) return -1;
-                return a.avgLatency - b.avgLatency;
-            });
-        }
-        const attention = entries.filter(e => !dormant.has(e.url) && !e.currentUp).sort((a,b) => b.consecFails - a.consecFails);
         const pool = activeUp.length + attention.length;
         const health = pool > 0 ? Math.round((activeUp.length / pool) * 100) : 0;
         const healthCls = health >= 80 ? 'great' : health >= 50 ? 'ok' : 'poor';
-        const avgLatVals = activeUp.filter(e => e.avgLatency != null);
-        const avgLat = avgLatVals.length ? Math.round(avgLatVals.reduce((s,e) => s + e.avgLatency, 0) / avgLatVals.length) : null;
+        const lat = activeUp.filter(t => t.avg_latency_ms != null);
+        const avgLat = lat.length ? Math.round(lat.reduce((s, t) => s + t.avg_latency_ms, 0) / lat.length) : null;
 
         const scoreCls = v => v >= 80 ? 'great' : v >= 60 ? 'ok' : 'poor';
-        const scoreEl = e => e.score != null
-            ? `<span class="ts-score ${scoreCls(e.score)}">${e.score}</span>`
+        const scoreEl = t => t.score != null
+            ? `<span class="ts-score ${scoreCls(t.score)}" title="${escHtml(componentTip(t))}">${t.score}</span>`
             : `<span class="ts-score" style="color:var(--muted)">-</span>`;
+        const cov = t => t.coverage_pct != null ? `${Math.round(t.coverage_pct)}%` : '-';
+        const note = t => t.selected ? '<span class="ts-badge watching" style="color:var(--success);border-color:var(--success)">INJECTED</span>'
+            : (t.reason ? `<span class="ts-fails" title="${escHtml(t.reason)}">${escHtml(t.reason)}</span>` : '');
 
-        const sortBar = `<div class="stats-sort-bar">Sort by:
-            <button class="stats-sort-btn ${statsSortBy==='score'?'active':''}" data-sort="score" onclick="setSortBy('score')">Score</button>
-            <button class="stats-sort-btn ${statsSortBy==='latency'?'active':''}" data-sort="latency" onclick="setSortBy('latency')">Latency</button>
-            ${aiEnabled ? '<span style="margin-left:6px;color:var(--success)">AI</span>' : ''}
-        </div>`;
+        const sortBtn = (mode, label) => `<button class="stats-sort-btn ${statsSortBy === mode ? 'active' : ''}" onclick="setSortBy('${mode}')">${label}</button>`;
+        const sortBar = `<div class="stats-sort-bar">Sort by: ${sortBtn('score', 'Score')}${sortBtn('coverage', 'Coverage')}${sortBtn('latency', 'Latency')}
+            <span style="margin-left:10px;color:var(--muted)">Columns: coverage of your torrents &middot; uptime &middot; latency &middot; score (hover for the breakdown)</span></div>`;
 
-        const aRow = e => `<div class="ts-row"><span class="ts-dot green"></span><span class="ts-url">${escHtml(e.url)}</span><span class="ts-uptime">${e.uptimePct}%</span><span class="ts-latency">${e.avgLatency != null ? e.avgLatency + 'ms' : '-'}</span>${scoreEl(e)}</div>`;
-        const dRow = e => {
-            const watching = e.consecFails < 2;
-            return `<div class="ts-row"><span class="ts-dot ${watching ? 'yellow' : 'red'}"></span><span class="ts-url">${escHtml(e.url)}</span><span class="ts-badge ${watching ? 'watching' : 'failing'}">${watching ? 'WATCHING' : 'FAILING'}</span><span class="ts-fails">${e.consecFails} fail(s)</span></div>`;
+        const aRow = t => `<div class="ts-row"><span class="ts-dot green"></span><span class="ts-url">${escHtml(t.url)}</span>${note(t)}<span class="ts-uptime" title="Share of sampled torrents this tracker has seeders for">${cov(t)}</span><span class="ts-uptime">${t.uptime_pct}%</span><span class="ts-latency">${t.avg_latency_ms != null ? t.avg_latency_ms + 'ms' : '-'}</span>${scoreEl(t)}</div>`;
+        const dRow = t => {
+            const watching = t.consec_fails < 2;
+            return `<div class="ts-row"><span class="ts-dot ${watching ? 'yellow' : 'red'}"></span><span class="ts-url">${escHtml(t.url)}</span><span class="ts-badge ${watching ? 'watching' : 'failing'}">${watching ? 'WATCHING' : 'FAILING'}</span><span class="ts-fails">${t.consec_fails} fail(s)</span></div>`;
         };
-        const dormantRow = (url, entry) => `<div class="ts-row"><span class="ts-dot blue"></span><span class="ts-url">${escHtml(url)}</span><span class="ts-fails">${entry.failures} fail(s)</span><button class="ts-wake-btn" data-url="${escHtml(url)}" onclick="wakeTracker(this.dataset.url)">Wake</button></div>`;
+        const pRow = t => `<div class="ts-row"><span class="ts-dot blue"></span><span class="ts-url">${escHtml(t.url)}</span><span class="ts-fails">${t.failures} fail(s), ${t.state === 'hibernate' ? 'hibernating' : 'sleeping'}</span><button class="ts-wake-btn" data-url="${escHtml(t.url)}" onclick="wakeTracker(this.dataset.url)">Wake</button></div>`;
 
-        const section = (id, label, cls, items, rows) => !items.length ? '' : `<div class="ts-section" id="${id}"><div class="ts-section-header ${cls}" onclick="toggleSection('${id}')"><span>${label}</span><span class="ts-count">${items.length}</span><span class="ts-collapse-arrow">v</span></div><div class="ts-list">${rows}</div></div>`;
+        const section = (id, label, cls, items, rowFn, collapsed) => !items.length ? '' : `<div class="ts-section ${collapsed ? 'collapsed' : ''}" id="${id}"><div class="ts-section-header ${cls}" onclick="toggleSection('${id}')"><span>${label}</span><span class="ts-count">${items.length}</span><span class="ts-collapse-arrow">v</span></div><div class="ts-list">${items.map(rowFn).join('')}</div></div>`;
 
         container.innerHTML = sortBar + `
             <div class="ts-health-bar">
                 <div class="ts-health-score"><div class="ts-health-num ${healthCls}">${health}%</div><div class="ts-health-lbl">Active Health</div></div>
                 <div class="ts-health-body">
                     <div class="ts-health-stats">
-                        <div class="ts-hs-item"><span class="ts-hs-label">Active</span><span class="ts-hs-val">${activeUp.length + attention.length}</span><span class="ts-hs-sub">${activeUp.length} up, ${attention.length} failing</span></div>
-                        <div class="ts-hs-item"><span class="ts-hs-label">Parked</span><span class="ts-hs-val">${dormant.size}</span><span class="ts-hs-sub">${sleeping.size} sleeping, ${hibernating.size} hibernating</span></div>
+                        <div class="ts-hs-item"><span class="ts-hs-label">In qBittorrent</span><span class="ts-hs-val">${(data.injected || []).length}</span><span class="ts-hs-sub">best of ${activeUp.length} live</span></div>
+                        <div class="ts-hs-item"><span class="ts-hs-label">Active</span><span class="ts-hs-val">${pool}</span><span class="ts-hs-sub">${activeUp.length} up, ${attention.length} failing</span></div>
+                        <div class="ts-hs-item"><span class="ts-hs-label">Parked</span><span class="ts-hs-val">${dormant.length}</span><span class="ts-hs-sub">${dormant.filter(t => t.state === 'sleep').length} sleeping, ${dormant.filter(t => t.state === 'hibernate').length} hibernating</span></div>
                         <div class="ts-hs-item"><span class="ts-hs-label">Avg Latency</span><span class="ts-hs-val">${avgLat != null ? avgLat + 'ms' : '-'}</span></div>
-                        <div class="ts-hs-item"><span class="ts-hs-label">Total Runs</span><span class="ts-hs-val">${(history.meta && history.meta.total_runs) || 0}</span></div>
+                        <div class="ts-hs-item"><span class="ts-hs-label">Total Runs</span><span class="ts-hs-val">${(data.meta && data.meta.total_runs) || 0}</span></div>
                     </div>
                 </div>
             </div>
-            ${section('s-up','Active - Up','green',activeUp,activeUp.map(aRow).join(''))}
-            ${section('s-attn','Attention','yellow',attention,attention.map(dRow).join(''))}
-            ${dormant.size ? `<div class="ts-section" id="s-parked"><div class="ts-section-header blue" onclick="toggleSection('s-parked')"><span>Parked</span><span class="ts-count">${dormant.size}</span><span class="ts-collapse-arrow">v</span></div><div class="ts-list">${[...dormant].map(u => dormantRow(u, sleepData[u])).join('')}</div></div>` : ''}
+            ${section('s-inj', 'Injected into qBittorrent', 'green', injected, aRow, false)}
+            ${section('s-up', 'All live trackers', 'green', activeUp, aRow, injected.length > 0)}
+            ${section('s-attn', 'Attention', 'yellow', attention, dRow, false)}
+            ${section('s-parked', 'Parked', 'blue', dormant, pRow, true)}
         `;
+    }
+
+    function componentTip(t) {
+        if (!t.components) return '';
+        const names = { coverage: 'coverage', stability: 'stability', feedback: 'qBittorrent feedback', latency: 'latency', reputation: 'reputation', protocol: 'protocol' };
+        const parts = Object.entries(t.components).map(([k, v]) => `${names[k] || k}: ${v == null ? 'no data' : v}`);
+        if (t.open === false) parts.push('closed tracker');
+        if (t.sources != null) parts.push(`listed by ${t.sources} source(s)`);
+        return parts.join(' | ');
     }
 
     function toggleSection(id) { document.getElementById(id)?.classList.toggle('collapsed'); }
@@ -893,14 +955,28 @@
     }
 
     async function previewCandidate(candidate) {
-        toast('Fetching preview...', 'ok');
+        const panel = document.getElementById('previewPanel'), body = document.getElementById('previewBody');
+        panel.style.display = '';
+        body.innerHTML = `<div class="log-empty">Fetching ${escHtml(candidate.label || candidate.url)}...</div>`;
         try {
-            const res = await fetch(`${BRIDGE}/api/tracker-sources/preview`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: candidate.url, source_type: candidate.source_type }) });
+            const res = await fetch(`${BRIDGE}/api/tracker-sources/preview`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: candidate.raw_url || candidate.url, source_type: candidate.source_type, label: candidate.label }) });
             const j = await res.json();
-            if (j.note) { toast(j.note, 'ok'); return; }
-            if (!j.ok) { toast(j.error || 'Preview failed', 'err'); return; }
-            toast(`${j.new_count} new, ${j.existing_count} already known.`, 'ok');
-        } catch { toast('Preview failed', 'err'); }
+            if (j.note) { body.innerHTML = `<div style="font-size:12px;color:var(--muted)">${escHtml(j.note)}</div>`; return; }
+            if (!j.ok) { body.innerHTML = `<div style="font-size:12px;color:var(--danger)">${escHtml(j.error || 'Preview failed')}</div>`; return; }
+            const m = j.metrics || {}, q = j.quality;
+            const cell = (label, val) => `<div class="ts-hs-item"><span class="ts-hs-label">${label}</span><span class="ts-hs-val">${escHtml(val)}</span></div>`;
+            const flags = (q ? q.red_flags : m.red_flags) || [];
+            const protos = Object.entries(m.protocol_counts || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || '-';
+            body.innerHTML = `
+                <div style="font-size:13px;font-weight:600;margin-bottom:10px">${escHtml(candidate.label || candidate.url)}</div>
+                <div class="ts-health-stats">
+                    ${cell('Trackers', j.total)}${cell('New to you', j.new_count)}${cell('Already known', j.existing_count)}
+                    ${cell('Well-formed', (m.format_score ?? '-') + '%')}${cell('Diversity', (m.diversity_score ?? '-') + '/100')}${cell('Protocols', protos)}
+                </div>
+                ${q ? `<div style="margin-top:12px;font-size:12px"><strong>${q.source === 'ollama' ? 'Model assessment' : 'Assessment'}:</strong> ${escHtml(q.recommendation)} (${escHtml(q.overall_score)}/100)<div style="color:var(--muted);margin-top:4px">${escHtml(q.reasoning || '')}</div></div>` : ''}
+                ${flags.length ? `<div style="margin-top:10px;font-size:12px;color:var(--warn)">Flags:<ul style="margin:4px 0 0 18px;padding:0">${flags.map(f => `<li>${escHtml(f)}</li>`).join('')}</ul></div>` : ''}
+                ${(j.sample || []).length ? `<div style="margin-top:10px;font-size:11px;color:var(--muted)">Sample of new trackers:</div><div style="font-family:var(--mono);font-size:11px;margin-top:4px">${j.sample.slice(0, 8).map(escHtml).join('<br>')}</div>` : ''}`;
+        } catch { body.innerHTML = '<div style="font-size:12px;color:var(--danger)">Preview failed.</div>'; }
     }
     async function approveCandidate(candidate) {
         const res = await fetch(`${BRIDGE}/api/tracker-sources/approve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ candidate }) });
@@ -924,6 +1000,7 @@
         document.getElementById('schedTimeField').style.display     = (freq === 'daily' || freq === 'weekly') ? '' : 'none';
         document.getElementById('schedDayField').style.display      = freq === 'weekly' ? '' : 'none';
         document.getElementById('schedIntervalField').style.display = freq === 'interval' ? '' : 'none';
+        document.getElementById('schedMinuteField').style.display   = freq === 'hourly' ? '' : 'none';
     }
 
     async function loadSchedules() {
@@ -946,7 +1023,7 @@
     function freqLabel(s) {
         if (s.frequency === 'daily') return `Daily @ ${s.time}`;
         if (s.frequency === 'weekly') return `Weekly (${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][s.day_of_week]}) @ ${s.time}`;
-        if (s.frequency === 'hourly') return 'Hourly';
+        if (s.frequency === 'hourly') return `Hourly @ :${String(s.minute ?? 0).padStart(2, '0')}`;
         if (s.frequency === 'interval') return `Every ${s.interval_minutes}m`;
         return s.frequency;
     }
@@ -958,6 +1035,7 @@
             time: document.getElementById('newSchedTime').value.trim() || '03:00',
             day_of_week: parseInt(document.getElementById('newSchedDay').value) || 0,
             interval_minutes: parseInt(document.getElementById('newSchedInterval').value) || 60,
+            minute: parseInt(document.getElementById('newSchedMinute').value) || 0,
         };
         const res = await fetch(`${BRIDGE}/api/schedules`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         const j = await res.json();
@@ -1002,28 +1080,26 @@
         const el = document.getElementById('runHistoryContent');
         el.innerHTML = '<div class="log-empty">Loading...</div>';
         try {
-            const res = await fetch(`${BRIDGE}/api/tracker-history`, { cache: 'no-store' });
-            const history = await res.json();
-            const runs = buildRunSummaries(history);
+            const res = await fetch(`${BRIDGE}/api/jobs/history?limit=100`, { cache: 'no-store' });
+            const runs = (await res.json()).filter(r => r.type === 'trackerping');
             if (!runs.length) {
-                el.innerHTML = '<div class="log-empty">No run history yet. Complete a TrackerPing run first.</div>';
+                el.innerHTML = '<div class="log-empty">No runs recorded yet.</div>';
                 return;
             }
-            const maxUp = Math.max(...runs.map(r => r.up));
+            const maxUp = Math.max(1, ...runs.map(r => r.passed || 0));
             el.innerHTML = runs.map(r => {
-                const d = new Date(r.ts);
-                const ts = d.toLocaleString('en-GB', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit', hour12:false });
-                const total = r.up + r.down;
-                const pct = total > 0 ? Math.round((r.up / total) * 100) : 0;
-                const barPct = maxUp > 0 ? Math.round((r.up / maxUp) * 100) : 0;
-                const lat = r.avgLatency != null ? r.avgLatency + 'ms' : '-';
+                const ts = new Date(r.started_at * 1000).toLocaleString('en-GB', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit', hour12:false });
+                const ok = r.status === 'done';
+                const secs = r.ended_at ? Math.max(0, Math.round(r.ended_at - r.started_at)) : null;
+                const detail = ok
+                    ? `<span class="run-hist-up">${r.passed ?? 0} up</span><span class="run-hist-down">${Math.max(0, (r.active ?? 0) - (r.passed ?? 0))} down</span><span class="run-hist-lat">${r.injected ?? 0} injected</span>`
+                    : `<span class="run-hist-down" style="flex:1" title="${escHtml(r.error || '')}">${escHtml(r.status)}${r.error ? ': ' + escHtml(r.error.slice(0, 90)) : ''}</span>`;
                 return `<div class="run-hist-entry">
                     <span class="run-hist-ts">${ts}</span>
-                    <span class="run-hist-up">${r.up} up</span>
-                    <span class="run-hist-down">${r.down} down</span>
-                    <span class="run-hist-lat">${lat} avg</span>
-                    <span style="font-family:var(--mono);font-size:10px;color:var(--muted);min-width:36px">${pct}%</span>
-                    <div class="run-hist-bar"><div class="run-hist-bar-fill" style="width:${barPct}%"></div></div>
+                    <span style="font-family:var(--mono);font-size:10px;color:var(--muted);min-width:70px">${escHtml(r.trigger.startsWith('schedule') ? 'scheduled' : r.trigger)}</span>
+                    ${detail}
+                    <span style="font-family:var(--mono);font-size:10px;color:var(--muted);min-width:36px">${secs != null ? secs + 's' : ''}</span>
+                    <div class="run-hist-bar"><div class="run-hist-bar-fill" style="width:${ok ? Math.round(((r.passed || 0) / maxUp) * 100) : 0}%"></div></div>
                 </div>`;
             }).join('');
         } catch {
@@ -1031,44 +1107,11 @@
         }
     }
 
-    function buildRunSummaries(historyData) {
-        const trackers = historyData.trackers || {};
-        const allResults = [];
-        for (const [url, data] of Object.entries(trackers)) {
-            for (const run of (data.runs || [])) {
-                const ts = new Date(run.ts).getTime();
-                if (!isNaN(ts)) allResults.push({ ts, status: run.status, latency_ms: run.latency_ms });
-            }
-        }
-        if (!allResults.length) return [];
-        allResults.sort((a, b) => b.ts - a.ts);
-
-        // Cluster results within 60 seconds of each other into a single run
-        const runs = [];
-        let cur = null;
-        for (const r of allResults) {
-            if (!cur || (cur.ts - r.ts) > 60000) {
-                cur = { ts: r.ts, up: 0, down: 0, latencies: [] };
-                runs.push(cur);
-            }
-            if (r.status === 'UP') {
-                cur.up++;
-                if (r.latency_ms != null) cur.latencies.push(r.latency_ms);
-            } else {
-                cur.down++;
-            }
-        }
-        return runs.map(r => ({
-            ts: r.ts,
-            up: r.up,
-            down: r.down,
-            avgLatency: r.latencies.length ? Math.round(r.latencies.reduce((a,b)=>a+b,0)/r.latencies.length) : null,
-        }));
-    }
-
     loadConfig();
     restoreLastStats();
     attachToActiveRun();
+    // Deep links: /#stats, /#config, ... open that tab directly
+    if (location.hash && document.getElementById('page-' + location.hash.slice(1))) switchPage(location.hash.slice(1));
     fetch(`${BRIDGE}/api/ping`, { cache: 'no-store' }).then(r => r.json()).then(p => {
         const l = document.getElementById('schedTimeLabel');
         if (l && p.timezone) l.textContent = `Time (HH:MM, ${p.timezone})`;

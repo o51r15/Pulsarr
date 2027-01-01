@@ -1,23 +1,20 @@
+# The Docker CLI is needed to start the short-lived worker containers that run
+# inside the VPN container's network namespace. Copying the static binary from
+# the official image avoids adding an apt repository to the Python image.
+FROM docker:cli AS dockercli
+
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="Pulsarr" \
-      org.opencontainers.image.description="Automated BitTorrent tracker management for qBittorrent" \
+      org.opencontainers.image.description="Keeps qBittorrent supplied with the best-performing public trackers" \
       org.opencontainers.image.source="https://github.com/o51r15/pulsarr"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
 
-# Install Docker CLI so Pulsarr can spawn ephemeral ping containers via the
-# mounted Docker socket (/var/run/docker.sock) when VPN_CONTAINER is set.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
-    install -m 0755 -d /etc/apt/keyrings && \
-    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg && \
-    chmod a+r /etc/apt/keyrings/docker.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-    https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends docker-ce-cli && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -25,11 +22,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app/ ./app/
 COPY static/ ./static/
 COPY config.example.json .
-COPY tracker_urls.txt .
 
 RUN mkdir -p /app/data
 
 EXPOSE 7374
 VOLUME ["/app/data"]
+
+HEALTHCHECK --interval=60s --timeout=5s --start-period=20s --retries=3 \
+    CMD python3 -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:7374/api/ping', timeout=4).status == 200 else 1)"
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7374", "--log-level", "info"]
