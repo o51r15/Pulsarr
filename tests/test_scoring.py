@@ -3,7 +3,7 @@ import json
 
 from aiohttp import web
 
-from app.core import qbt, scoring
+from app.core import existing, qbt, scoring
 from app.core.probe import ProbeResult
 
 
@@ -222,10 +222,12 @@ def test_client_against_fake_qbittorrent():
                 out["feedback"] = await qbt.gather_feedback(c, ts)
                 await c.set_default_trackers(["udp://new.example:1/a", "udp://old.example:1/a"])
                 out["stored"] = await c.default_trackers()
-                out["stalled"] = await qbt.inject_existing(c, ts, ["udp://new.example:1/a", "udp://old.example:1/a"], "stalled")
+                r = await existing.apply(c, ts, ["udp://new.example:1/a", "udp://old.example:1/a"], "stalled")
+                out["stalled"] = (r.torrents_changed, r.added)
                 calls["add_stalled"], calls["add"] = calls["add"], []
-                out["all"] = await qbt.inject_existing(c, ts, ["udp://new.example:1/a", "udp://old.example:1/a"], "all")
-                out["off"] = await qbt.inject_existing(c, ts, ["x"], "off")
+                await existing.apply(c, ts, ["udp://new.example:1/a", "udp://old.example:1/a"], "all")
+                r = await existing.apply(c, ts, ["x"], "off")
+                out["off"] = (r.torrents_changed, r.added)
         finally:
             await runner.cleanup()
         return out

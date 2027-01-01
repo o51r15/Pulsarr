@@ -98,6 +98,9 @@ class AppConfig(BaseModel):
     min_inject:          int         = 5          # fewer eligible than this: keep qBittorrent's current list
     # Existing torrents: "stalled" (public torrents stuck with no peers), "all" (every public torrent), "off"
     inject_existing:     str         = "stalled"
+    # A public torrent stalled longer than this gets a deep scan: its own hash is
+    # checked on every live tracker, and it keeps only trackers that have seeders for it.
+    deep_scan_hours:     float       = 6.0
 
     @field_validator("connection_mode")
     @classmethod
@@ -113,6 +116,11 @@ class AppConfig(BaseModel):
     @classmethod
     def validate_inject_existing(cls, v: str) -> str:
         return v if v in ("stalled", "all", "off") else "stalled"
+
+    @field_validator("deep_scan_hours")
+    @classmethod
+    def clamp_deep_scan(cls, v: float) -> float:
+        return max(0.0, min(float(v), 720.0))
 
     @field_validator("history_days")
     @classmethod

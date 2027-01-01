@@ -32,7 +32,7 @@ It's built to keep that list right over time rather than to test once: trackers 
 - Sources: plain list URLs, whole GitHub repos, web pages, and trackers you type in
 - Discovery: finds new tracker lists and shows what's in them before you add one
 - A public blacklist of bad trackers, used by default
-- Adds trackers to stalled public torrents. Private torrents are never touched
+- Adds trackers to stalled public torrents. One that stays stalled gets a deep scan and keeps only the trackers that have seeders for it. Private torrents are never touched
 - Trackers that keep failing sleep for 48 hours, then 7 days, so runs stay short
 - A scheduler: daily, weekly, hourly or every so many minutes. A run missed while Pulsarr was off happens when it starts again
 - Notifications through ntfy, Pushover or a webhook
@@ -160,10 +160,11 @@ Leaving one empty is the same as leaving it out.
 ## What it changes in qBittorrent
 
 - The list under Options › BitTorrent › **Automatically add these trackers to new downloads** is replaced with the chosen trackers.
-- Public torrents that are stalled, meaning downloading with no peers, get the chosen trackers added. You can widen that to all public torrents or turn it off.
+- Public torrents that are stalled, meaning downloading with no progress, get the chosen trackers added. You can widen that to all public torrents or turn it off.
+- A public torrent that has been stalled for longer than **Deep Scan After** (6 hours unless you change it) gets a deep scan: Pulsarr asks every live tracker about that torrent's own hash, and the torrent keeps only the trackers that report seeders for it. If no tracker has seeders, the torrent is left as it is.
 - Private torrents are never changed, and they're never used in the coverage sample.
 
-Pulsarr only adds trackers to torrents. It doesn't remove any.
+Pulsarr remembers which trackers it added to which torrent, and those are the only ones it ever removes. Trackers that came with a torrent, or that you added yourself, stay.
 
 ## Documentation
 

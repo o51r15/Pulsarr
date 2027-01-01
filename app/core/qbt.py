@@ -5,7 +5,8 @@ What Pulsarr does with qBittorrent:
   - reads the torrent list (to sample hashes for coverage, and to find stalled torrents)
   - reads per-torrent tracker status (feedback on how injected trackers perform)
   - sets the "automatically add these trackers to new downloads" list
-  - adds trackers to existing public torrents, when enabled
+  - adds trackers to existing public torrents, and removes ones it added earlier
+    (see existing.py), when enabled
 
 Private torrents are never modified and never sampled: a torrent is only
 touched when qBittorrent explicitly reports private = false.
@@ -132,6 +133,12 @@ class QbtClient:
             data={"hash": torrent_hash, "urls": "\n".join(urls)},
         )
 
+    async def remove_trackers(self, torrent_hash: str, urls: list[str]) -> None:
+        await self._request(
+            "POST", "/api/v2/torrents/removeTrackers", label="Remove trackers",
+            data={"hash": torrent_hash, "urls": "|".join(urls)},
+        )
+
     async def default_trackers(self) -> list[str]:
         prefs = json.loads(await self._request("GET", "/api/v2/app/preferences", label="Preferences"))
         return [ln.strip() for ln in (prefs.get("add_trackers") or "").split("\n") if ln.strip()]
@@ -176,29 +183,3 @@ async def gather_feedback(client: QbtClient, torrents: list[dict], limit: int = 
                     entry["working"] += 1
                     entry["peers"] += max(0, int(tr.get("num_peers") or 0))
     return totals
-
-
-async def inject_existing(client: QbtClient, torrents: list[dict], trackers: list[str], mode: str) -> tuple[int, int]:
-    """
-    Adds `trackers` to existing public torrents. mode "stalled": only torrents
-    downloading with no peers; mode "all": every public torrent.
-    Returns (torrents_changed, trackers_added).
-    """
-    if mode == "off" or not trackers:
-        return 0, 0
-    targets = [
-        t for t in torrents
-        if is_public(t) and (mode == "all" or t.get("state") == "stalledDL")
-    ]
-    changed = added = 0
-    for t in targets:
-        try:
-            present = {tr["url"] for tr in await client.torrent_trackers(t["hash"])}
-            missing = [u for u in trackers if u not in present]
-            if missing:
-                await client.add_trackers(t["hash"], missing)
-                changed += 1
-                added += len(missing)
-        except (QbtConnectionError, ValueError) as exc:
-            logger.warning("Could not add trackers to one torrent: %s", exc)
-    return changed, added

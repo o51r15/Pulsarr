@@ -274,6 +274,7 @@
                             <option value="off">New torrents only</option>
                         </select>
                     </div>
+                    <div class="field"><label>Deep Scan After (hours stalled)</label><input type="number" id="cfgDeepScanHours" min="0" max="720" step="0.5"><div style="font-size:10px;color:var(--muted);margin-top:4px">A public torrent stalled longer than this is checked by its own hash on every live tracker, and keeps only the trackers that have seeders for it. Before that it gets the best list.</div></div>
                 </div>
                 <div class="field" id="coverageHashesField" style="display:none;margin-top:12px"><label>Coverage Hashes (one info-hash or magnet link per line)</label><textarea id="cfgCoverageHashes" placeholder="0123456789abcdef0123456789abcdef01234567"></textarea></div>
                 <label class="toggle-row"><input type="checkbox" id="cfgPreferUdp"> Prefer UDP trackers when scores are close</label>
@@ -634,6 +635,7 @@
             document.getElementById('cfgCoverageMode').value    = currentConfig.coverage_mode || 'library';
             document.getElementById('cfgCoverageHashes').value  = (currentConfig.coverage_hashes || []).join('\n');
             document.getElementById('cfgInjectExisting').value  = currentConfig.inject_existing || 'stalled';
+            document.getElementById('cfgDeepScanHours').value   = currentConfig.deep_scan_hours ?? 6;
             document.getElementById('cfgPreferUdp').checked     = currentConfig.prefer_udp !== false;
             document.getElementById('cfgNtfyNotify').checked    = !!currentConfig.ntfy_notify;
             onCoverageModeChange();
@@ -712,6 +714,7 @@
             coverage_mode:       document.getElementById('cfgCoverageMode').value,
             coverage_hashes:     document.getElementById('cfgCoverageHashes').value.split('\n').map(s => s.trim()).filter(Boolean),
             inject_existing:     document.getElementById('cfgInjectExisting').value,
+            deep_scan_hours:     (() => { const v = parseFloat(document.getElementById('cfgDeepScanHours').value); return Number.isNaN(v) ? 6 : v; })(),
             prefer_udp:          document.getElementById('cfgPreferUdp').checked,
             proxy_url:           document.getElementById('cfgProxyUrl').value.trim(),
             connection_mode:     document.getElementById('cfgConnectionMode').value,

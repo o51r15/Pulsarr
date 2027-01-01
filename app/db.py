@@ -151,7 +151,25 @@ CREATE TABLE injected (
 ALTER TABLE runs ADD COLUMN injected INTEGER;
 """
 
-MIGRATIONS = [SCHEMA_V1, SCHEMA_V2]
+SCHEMA_V3 = """
+-- Public torrents currently stalled: since when, and how much was left then.
+-- A change in amount_left means the torrent made progress, and the clock restarts.
+CREATE TABLE stalled (
+    hash        TEXT PRIMARY KEY,
+    since       REAL    NOT NULL,
+    amount_left INTEGER NOT NULL
+);
+
+-- Trackers Pulsarr itself added to an existing torrent. Only these are ever removed.
+CREATE TABLE torrent_trackers (
+    hash TEXT NOT NULL,
+    url  TEXT NOT NULL,
+    deep INTEGER NOT NULL DEFAULT 0,   -- 1 = added because it has seeders for this torrent
+    PRIMARY KEY (hash, url)
+) WITHOUT ROWID;
+"""
+
+MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3]
 
 
 def init(path: Path | str) -> None:
