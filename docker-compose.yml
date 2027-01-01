@@ -1,7 +1,9 @@
-# Pulsarr — direct or proxy mode (no VPN container)
+# Pulsarr
 #
-# No VPN network attached. Pulsarr pings in-process directly or via
-# SOCKS5/HTTP proxy. Set connection_mode and proxy_url in the GUI Config tab.
+# Pulsarr stays on the normal Docker network and reaches qBittorrent by its
+# LAN address. With VPN_CONTAINER set, every connection to a tracker is made
+# from a short-lived container inside that VPN container's network (this is
+# what the Docker socket mount is for).
 
 services:
   pulsarr:
@@ -18,10 +20,14 @@ services:
       - QBT_USER=admin
       - QBT_PASS=changeme
       # Optional:
+      # - VPN_CONTAINER=gluetun                 # route all tracker traffic through this container
+      # - TZ=America/New_York                   # schedules use this time zone (default UTC)
+      # - PULSARR_API_KEY=                      # require this key for the GUI and API
       # - GITHUB_TOKEN=
+      # - NTFY_URL=https://ntfy.sh/your-topic
+      # - NTFY_TOKEN=
       # - PUSHOVER_USER=
       # - PUSHOVER_TOKEN=
       # - WEBHOOK_URL=
-      # - OLLAMA_URL=http://192.168.1.x:11434
+      # - OLLAMA_URL=http://192.168.1.x:11434   # optional: model opinion on new sources in Discovery
       # - OLLAMA_MODEL=gemma4:latest
-      # - VPN_CONTAINER=                        # leave empty — no VPN container in this compose

@@ -21,12 +21,12 @@ from typing import Awaitable, Callable
 import aiohttp
 
 from . import sources as sources_module
-from .collect import VALID_SCHEMES
+from .collect import VALID_SCHEMES, fetch_text
 from .sources import DiscoveryCandidate, TrackerSources
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_USER_AGENT = "Pulsarr-Discovery/2.0"
+DEFAULT_USER_AGENT = "Pulsarr-Discovery/3.0"
 
 LogFn = Callable[[str, str], Awaitable[None]]
 
@@ -47,7 +47,7 @@ WELL_KNOWN_SOURCES = [
     ("https://github.com/XIU2/TrackersListCollection", "XIU2/TrackersListCollection", "github_repo"),
 ]
 
-GITHUB_SEARCH_TERMS = ["torrent+tracker+list", "bittorrent+announce+trackers+list"]
+GITHUB_SEARCH_TERMS = ["torrent tracker list", "bittorrent announce trackers list"]
 
 
 def is_tracker_list(content: str) -> bool:
@@ -72,7 +72,9 @@ def _add_candidate(
     if url in known_urls or url in sources.discovery.dismissed or url in candidate_urls:
         return False
     candidate_urls.add(url)
-    sources.discovery.candidates.append(
+    # Written straight to the database, one row: edits made in the GUI while
+    # discovery is running are never overwritten by a bulk save at the end.
+    return sources_module.add_candidate(
         DiscoveryCandidate(
             url=url,
             raw_url=raw_url or url,
@@ -83,7 +85,6 @@ def _add_candidate(
             discovered_date=datetime.now(timezone.utc).isoformat(),
         )
     )
-    return True
 
 
 async def _check_well_known(
@@ -108,19 +109,15 @@ async def _check_well_known(
             continue
 
         try:
-            async with session.get(
-                url, timeout=aiohttp.ClientTimeout(total=10),
-                headers={"User-Agent": DEFAULT_USER_AGENT},
-            ) as resp:
-                content = await resp.text(errors="ignore")
+            content = await fetch_text(session, url, timeout=10, headers={"User-Agent": DEFAULT_USER_AGENT})
             if is_tracker_list(content):
                 if _add_candidate(sources, known_urls, candidate_urls, url, url, "raw_list", label):
                     new_count += 1
                     await log(f"[OK] New raw list candidate: {label}", "ok")
             else:
                 await log(f"  Not a tracker list (content mismatch): {url}", "info")
-        except Exception:
-            await log(f"  Could not reach: {url}", "warn")
+        except Exception as exc:
+            await log(f"  Could not reach: {url} ({type(exc).__name__}: {exc})", "warn")
 
     return new_count
 
@@ -173,6 +170,9 @@ async def _check_github_search(
                     await log("GitHub API rate limit hit on search. Add a Personal Access Token.", "warn")
                     rate_limited = True
                     continue
+                if resp.status != 200:
+                    await log(f"GitHub search returned HTTP {resp.status}.", "warn")
+                    continue
                 search_data = await resp.json()
         except Exception as exc:
             await log(f"GitHub search failed: {exc}", "warn")
@@ -204,6 +204,9 @@ async def _check_github_search(
                         )
                         rate_limited = True
                         break
+                    if resp.status != 200:
+                        await log(f"  Could not list files: {repo_path} (HTTP {resp.status})", "info")
+                        continue
                     tree = await resp.json()
 
                 txt_files = [
@@ -216,10 +219,7 @@ async def _check_github_search(
                     continue
 
                 sample_url = f"https://raw.githubusercontent.com/{repo_path}/HEAD/{txt_files[0]['path']}"
-                async with session.get(
-                    sample_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    sample_content = await resp.text(errors="ignore")
+                sample_content = await fetch_text(session, sample_url, timeout=10, headers=headers)
 
                 if is_tracker_list(sample_content):
                     if _add_candidate(
@@ -233,7 +233,11 @@ async def _check_github_search(
             except Exception as exc:
                 await log(f"  Could not check {repo_path} - {exc}", "warn")
 
-    sources.discovery.last_github_run = now.isoformat()
+    if rate_limited:
+        # Do not start the cooldown: the search did not actually complete.
+        await log("GitHub search was rate limited; it will be retried on the next discovery run.", "warn")
+    else:
+        sources_module.set_last_github_run(now.isoformat())
     await log(
         f"GitHub search complete. Repos checked: {len(repos_seen)}. Rate limited: {rate_limited}.",
         "info",
@@ -243,7 +247,7 @@ async def _check_github_search(
 
 async def run_discovery(tracker_urls: list[str], github_token: str, log: LogFn) -> TrackerSources:
     """
-    Runs both discovery phases and persists results to tracker-sources.json.
+    Runs both discovery phases; candidates are stored as they are found.
     Returns the updated TrackerSources.
     """
     sources = sources_module.load_sources()
@@ -257,11 +261,10 @@ async def run_discovery(tracker_urls: list[str], github_token: str, log: LogFn) 
         )
 
     total_new = new_well_known + new_github
+    sources = sources_module.load_sources()
     await log(
         f"=== Discovery complete: {total_new} new candidate(s). "
         f"{len(sources.discovery.candidates)} total pending. ===",
         "ok",
     )
-
-    sources_module.save_sources(sources)
     return sources

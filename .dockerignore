@@ -18,3 +18,7 @@ venv/
 docker-compose*.yml
 Thumbs.db
 desktop.ini
+tests/
+requirements-dev.txt
+.pytest_cache/
+.ruff_cache/

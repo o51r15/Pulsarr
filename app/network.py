@@ -1,122 +1,125 @@
 """
-network.py — Connection mode detection and VPN IP verification
+network.py — VPN verification
 
-Runs once at container startup. Two modes:
+When VPN_CONTAINER is set, every connection to a tracker is made from an
+ephemeral container inside that container's network namespace. Before each
+run (and once at startup, for display) Pulsarr fetches two addresses:
 
-VPN_CONTAINER is set (e.g. VPN_CONTAINER=gluetun):
-  Pings will be routed through a temporary container sharing that container's
-  network namespace. At startup we fetch both the host (Pulsarr's own) IP
-  and the VPN container's IP and store them. The run pipeline checks them
-  before pinging and aborts if they match (VPN not protecting traffic).
+  host_ip — the public IP of Pulsarr's own network (the unprotected address)
+  vpn_ip  — the public IP seen from inside the VPN container
 
-VPN_CONTAINER is not set:
-  Pings run in-process, direct or via SOCKS5/HTTP proxy per config.
+A run may proceed only when both are known and they differ. If either lookup
+fails, or the two match, the run is refused: nothing is sent to any tracker
+unless the VPN is proven to be in the path.
 
-This replaces the previous /sys/class/net tun/wg/tap interface detection,
-which was unreliable because docker-compose bridge networks produce the same
-interface patterns as real VPN networks on some hosts.
+When VPN_CONTAINER is not set, pings run in-process, direct or via proxy.
 """
 
 from __future__ import annotations
 
-import asyncio
+import ipaddress
 import logging
-import subprocess
+import time
 
 import aiohttp
 
+from . import docker_util
+
 logger = logging.getLogger(__name__)
 
+# Tried in order; the first valid answer wins. Several so one outage cannot block runs.
+IP_ECHO_URLS = (
+    "https://api.ipify.org",
+    "https://icanhazip.com",
+    "https://ifconfig.me/ip",
+)
 
-async def _fetch_ip(url: str = "https://api.ipify.org", timeout: float = 10.0) -> str | None:
+_VPN_IP_SCRIPT = (
+    "import urllib.request\n"
+    f"for u in {IP_ECHO_URLS!r}:\n"
+    "    try:\n"
+    "        print(urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'curl/8'}), timeout=8)"
+    ".read().decode().strip()); break\n"
+    "    except Exception:\n"
+    "        pass\n"
+)
+
+
+def _valid_ip(text: str) -> str | None:
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                return (await resp.text()).strip()
-    except Exception as exc:
-        logger.warning("Could not fetch external IP from %s: %s", url, exc)
+        return str(ipaddress.ip_address(text.strip()))
+    except ValueError:
         return None
 
 
-def _fetch_ip_via_container(vpn_container: str) -> str | None:
-    """
-    Spawns a minimal alpine container on the VPN container's network namespace
-    and fetches the external IP through it. This is exactly the same pattern
-    as the original PS implementation. Returns None on failure.
-    """
+async def fetch_host_ip(timeout: float = 8.0) -> str | None:
+    async with aiohttp.ClientSession(headers={"User-Agent": "curl/8"}) as session:
+        for url in IP_ECHO_URLS:
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    ip = _valid_ip(await resp.text())
+                    if resp.status == 200 and ip:
+                        return ip
+            except Exception as exc:
+                logger.warning("Could not fetch host IP from %s: %s", url, exc)
+    return None
+
+
+async def fetch_vpn_ip(vpn_container: str, image: str) -> tuple[str | None, str | None]:
+    """Returns (ip, error). Runs inside the VPN container's network namespace."""
     try:
-        result = subprocess.run(
-            [
-                "docker", "run", "--rm",
-                f"--network=container:{vpn_container}",
-                "alpine",
-                "wget", "--timeout=10", "-qO-", "https://api.ipify.org",
-            ],
-            capture_output=True, text=True, timeout=30,
+        out = await docker_util.run_in_vpn(
+            vpn_container, ["python3", "-c", _VPN_IP_SCRIPT], image=image, timeout=60
         )
-        ip = result.stdout.strip()
-        return ip if ip else None
-    except Exception as exc:
-        logger.warning("Could not fetch VPN container IP via docker run: %s", exc)
-        return None
+    except docker_util.WorkerError as exc:
+        return None, str(exc)
+    ip = _valid_ip(out.strip().splitlines()[0]) if out.strip() else None
+    return ip, None if ip else "no IP returned from inside the VPN container"
 
 
-async def detect(vpn_container: str = "") -> dict:
+async def detect(vpn_container: str = "", image: str = "") -> dict:
     """
-    Detect connection mode and fetch IPs for display and verification.
-
     Returns:
-        mode            "vpn" | "direct" | "proxy"
+        mode            "vpn" | "direct"
         vpn_detected    bool
         vpn_container   str — the configured container name, or ""
-        host_ip         str | None — Trackarr's own external IP
-        vpn_ip          str | None — IP seen through the VPN container, if configured
-        external_ip     str | None — alias for host_ip, for GUI compatibility
+        host_ip         str | None — Pulsarr's own public IP
+        vpn_ip          str | None — public IP seen through the VPN container
+        external_ip     str | None — the address trackers will see
         ips_match       bool | None — True if host_ip == vpn_ip (VPN not working)
+        verified        bool — True only when both IPs are known and differ
+        error           str | None — why verification failed
+        checked_at      float — unix time of this check
     """
-    host_ip = await _fetch_ip()
-
+    host_ip = await fetch_host_ip()
+    info = {
+        "mode": "direct", "vpn_detected": False, "vpn_container": "",
+        "host_ip": host_ip, "vpn_ip": None, "external_ip": host_ip,
+        "ips_match": None, "verified": False, "error": None, "checked_at": time.time(),
+    }
     if not vpn_container:
-        logger.info(
-            "No VPN_CONTAINER configured — direct/proxy mode. external_ip=%s", host_ip
-        )
-        return {
-            "mode":          "direct",
-            "vpn_detected":  False,
-            "vpn_container": "",
-            "host_ip":       host_ip,
-            "vpn_ip":        None,
-            "external_ip":   host_ip,
-            "ips_match":     None,
-        }
+        return info
 
-    logger.info("VPN_CONTAINER=%s — fetching VPN IP via ephemeral container...", vpn_container)
-    vpn_ip = await asyncio.get_event_loop().run_in_executor(
-        None, _fetch_ip_via_container, vpn_container
-    )
-
+    image = image or await docker_util.worker_image()
+    vpn_ip, vpn_error = await fetch_vpn_ip(vpn_container, image)
     ips_match = (host_ip == vpn_ip) if (host_ip and vpn_ip) else None
 
     if vpn_ip is None:
-        logger.warning(
-            "Could not reach VPN container '%s'. Is it running?", vpn_container
-        )
+        error = f"VPN container '{vpn_container}' could not be reached or has no connectivity ({vpn_error})."
+    elif host_ip is None:
+        error = "Could not determine Pulsarr's own public IP, so the VPN IP cannot be compared against it."
     elif ips_match:
-        logger.warning(
-            "CRITICAL: VPN IP (%s) matches host IP (%s) — VPN is NOT protecting traffic.",
-            vpn_ip, host_ip,
-        )
+        error = f"VPN is NOT protecting traffic: VPN container IP ({vpn_ip}) equals the host IP."
     else:
-        logger.info(
-            "VPN verified. Host IP: %s | VPN IP: %s", host_ip, vpn_ip
-        )
+        error = None
 
-    return {
-        "mode":          "vpn",
-        "vpn_detected":  True,
-        "vpn_container": vpn_container,
-        "host_ip":       host_ip,
-        "vpn_ip":        vpn_ip,
-        "external_ip":   vpn_ip or host_ip,
-        "ips_match":     ips_match,
-    }
+    info.update({
+        "mode": "vpn", "vpn_detected": True, "vpn_container": vpn_container,
+        "vpn_ip": vpn_ip, "external_ip": vpn_ip, "ips_match": ips_match,
+        "verified": error is None, "error": error,
+    })
+    if error:
+        logger.warning("VPN check failed: %s", error)
+    else:
+        logger.info("VPN verified. Host IP: %s | VPN IP: %s", host_ip, vpn_ip)
+    return info

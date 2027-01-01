@@ -1,49 +1,44 @@
 """
 run.py — Full TrackerPing pipeline orchestration
 
-Ties together collect -> ping -> latency -> sleep update -> inject -> verify.
-This is what a "Run Now" click or scheduled trigger actually executes.
+  0. verify the VPN            (VPN mode: every run, before anything else)
+  1. log in to qBittorrent     (torrent list: coverage sample, feedback, stalled torrents)
+  2. collect trackers          (source lists, GitHub repos, scrapes, manual) + blacklist
+  3. skip sleeping trackers
+  4. probe                     (liveness, latency, openness, coverage — one pass)
+  5. record history, update sleep state
+  6. score and select          (injection rules + operator diversity)
+  7. inject                    (qBittorrent's default list; stalled public torrents)
+
+Network rule: when VPN_CONTAINER is set, every packet addressed to a tracker
+is sent from inside the VPN container's network namespace, and the VPN IP is
+compared against the host IP at the start of every run. Source lists
+(GitHub, list URLs, scraped pages) and qBittorrent are not trackers and are
+reached directly.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from dataclasses import dataclass, field
-from pathlib import Path
+import time
+from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 import aiohttp
 
-from . import collect, history, inject, latency, ping, scoring, sleep
+from . import collect, history, probe, qbt, scoring, sleep
 from . import sources as sources_module
-from ..config import AppConfig, Env
+from .. import docker_util, network
+from ..config import DATA_DIR, AppConfig, Env, redact_proxy_url
 
 logger = logging.getLogger(__name__)
 
-CACHE_FILE = Path("/app/data/tracker-source-cache.json")
-KNOWN_TRACKERS_CACHE_FILE = Path("/app/data/known-trackers-cache.json")
+CACHE_FILE = DATA_DIR / "tracker-source-cache.json"
 
 LogFn = Callable[[str, str], Awaitable[None]]
-
-
-def _save_known_trackers_cache(trackers: set[str]) -> None:
-    try:
-        KNOWN_TRACKERS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        KNOWN_TRACKERS_CACHE_FILE.write_text(
-            json.dumps(sorted(trackers)), encoding="utf-8"
-        )
-    except Exception as exc:
-        logger.warning("Could not save known-trackers-cache.json: %s", exc)
-
-
-def load_known_trackers_cache() -> set[str]:
-    if not KNOWN_TRACKERS_CACHE_FILE.exists():
-        return set()
-    try:
-        return set(json.loads(KNOWN_TRACKERS_CACHE_FILE.read_text(encoding="utf-8")))
-    except Exception:
-        return set()
+NetworkInfoFn = Callable[[dict], None]
 
 
 @dataclass
@@ -51,9 +46,29 @@ class RunSummary:
     fetched: int = 0
     active: int = 0
     passed: int = 0
+    injected: int = 0
     success: bool = False
     error: str | None = None
-    results: list[dict] = field(default_factory=list)
+
+
+async def _probe(
+    urls: list[str], hashes: list[bytes], *, vpn_container: str, image: str, proxy_url: str | None,
+) -> list[probe.ProbeResult]:
+    """In-process in direct/proxy mode; inside the VPN network namespace in VPN mode."""
+    if not vpn_container:
+        return await probe.probe_all(urls, hashes, proxy_url=proxy_url)
+    out = await docker_util.run_in_vpn(
+        vpn_container, ["python3", "-m", "app.probe_worker"], image=image,
+        stdin=json.dumps({"urls": urls, "hashes": [h.hex() for h in hashes]}),
+        timeout=probe.worst_case_seconds(len(urls)),
+    )
+    try:
+        results = probe.from_json(json.loads(out))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise docker_util.WorkerError(f"probe worker returned unreadable output: {exc}") from exc
+    if {r.url for r in results} != set(urls):
+        raise docker_util.WorkerError("probe worker returned results for a different set of trackers")
+    return results
 
 
 async def run_trackerping(
@@ -61,230 +76,236 @@ async def run_trackerping(
     env: Env,
     connection_mode: str,
     log: LogFn,
-    network_info: dict | None = None,
+    on_network_info: NetworkInfoFn | None = None,
 ) -> RunSummary:
     summary = RunSummary()
-    network_info = network_info or {}
 
-    if not env.qbt_url or not env.qbt_user:
-        summary.error = "qBittorrent credentials not configured (QBT_URL / QBT_USER / QBT_PASS env vars)."
-        await log(summary.error, "error")
+    async def fail(message: str) -> RunSummary:
+        summary.error = message
+        await log(message, "error")
         return summary
 
-    # ------------------------------------------------------------------
-    # 0. VPN safety check
-    # ------------------------------------------------------------------
+    if not env.qbt_url or not env.qbt_user:
+        return await fail("qBittorrent credentials not configured (QBT_URL / QBT_USER / QBT_PASS env vars).")
+
     vpn_container = env.vpn_container
+    proxy_mode = not vpn_container and connection_mode == "proxy"
+    if proxy_mode and not config.proxy_url:
+        return await fail("Connection mode is 'proxy' but no proxy URL is set. Run aborted rather than probing directly.")
+    if proxy_mode and not config.proxy_url.startswith(("socks5://", "socks5h://", "http://", "https://")):
+        return await fail("Unsupported proxy URL scheme (use socks5://, socks5h://, http:// or https://). Run aborted rather than probing directly.")
+
+    # ------------------------------------------------------------------
+    # 0. VPN verification — every run, before anything touches a tracker
+    # ------------------------------------------------------------------
+    image = ""
     if vpn_container:
-        host_ip = network_info.get("host_ip")
-        vpn_ip  = network_info.get("vpn_ip")
-        ips_match = network_info.get("ips_match")
-
-        if vpn_ip is None:
-            summary.error = (
-                f"VPN container '{vpn_container}' is not reachable — "
-                f"cannot confirm VPN routing is active. Aborting."
-            )
-            await log(summary.error, "error")
-            return summary
-
-        if ips_match:
-            summary.error = (
-                f"CRITICAL: VPN is NOT protecting traffic. "
-                f"Host IP ({host_ip}) matches VPN container IP ({vpn_ip}). Aborting."
-            )
-            await log(summary.error, "error")
-            return summary
-
+        image = await docker_util.worker_image(env.pulsarr_image)
+        await log(f"Verifying VPN container '{vpn_container}'...", "info")
+        info = await network.detect(vpn_container, image)
+        if on_network_info:
+            on_network_info(info)
+        if not info["verified"]:
+            return await fail(f"VPN check failed — run aborted, no tracker was contacted. {info['error']}")
         await log(
-            f"VPN verified. Unprotected IP: {host_ip} | Protected IP: {vpn_ip}",
+            f"VPN verified. Host IP: {info['host_ip']} | VPN IP: {info['vpn_ip']} (differ, as required).",
             "ok",
         )
 
-    # ------------------------------------------------------------------
-    # 1. Collect
-    # ------------------------------------------------------------------
-    sources = sources_module.load_sources()
-    github_repos = [
-        collect.GithubRepoSource(id=r.id, url=r.url, label=r.label)
-        for r in sources.github_repos
-    ]
-    website_scrapes = [
-        collect.WebsiteScrapeSource(id=s.id, url=s.url, label=s.label)
-        for s in sources.website_scrape
-    ]
-    manual_trackers = sources.manual
-
-    async with aiohttp.ClientSession() as session:
-        collection = await collect.collect_all(
-            session=session,
-            tracker_urls=config.tracker_urls,
-            github_repos=github_repos,
-            website_scrapes=website_scrapes,
-            manual_trackers=manual_trackers,
-            github_token=env.github_token,
-            cache_file=CACHE_FILE,
-            log=log,
-        )
-
-    summary.fetched = len(collection.trackers)
-    if summary.fetched == 0:
-        summary.error = "No trackers collected."
-        await log(summary.error, "error")
-        return summary
-
-    _save_known_trackers_cache(collection.trackers)
-
-    # ------------------------------------------------------------------
-    # 1.5 Sleep/hibernate filtering
-    # ------------------------------------------------------------------
-    sleep_state = sleep.load_sleep_state()
-    sleep_state = {k: v for k, v in sleep_state.items() if k in collection.trackers}
-
-    dormant = sleep.get_dormant_set(sleep_state)
-    active_trackers = collection.trackers - dormant
-    summary.active = len(active_trackers)
-
-    sleep_counts = sleep.counts(sleep_state)
-    await log(
-        f"Active: {summary.active} | Sleeping (48h): {sleep_counts['sleeping']} | "
-        f"Hibernating (7d): {sleep_counts['hibernating']}",
-        "info",
-    )
-
-    if not active_trackers:
-        await log("[OK] All trackers are sleeping or hibernating. Skipping ping.", "ok")
-        sleep.save_sleep_state(sleep_state)
-        summary.success = True
-        return summary
-
-    # ------------------------------------------------------------------
-    # 1.7 Resolve hostnames and deduplicate by (IP, port)
-    # ------------------------------------------------------------------
-    active_trackers = await collect.resolve_and_deduplicate(
-        active_trackers, log, vpn_container=vpn_container
-    )
-
-    # ------------------------------------------------------------------
-    # 2. Ping
-    # ------------------------------------------------------------------
-    no_udp   = connection_mode == "proxy"
-    proxy_url = config.proxy_url if connection_mode == "proxy" else None
-
-    if vpn_container:
-        await log(f"Pinging via container '{vpn_container}' (VPN-routed network).", "info")
-    elif connection_mode == "proxy" and proxy_url:
-        await log(f"Using proxy: {proxy_url}", "info")
-        await log("NOTE: UDP trackers are skipped - proxies cannot tunnel UDP traffic.", "warn")
-    elif connection_mode == "vpn":
-        await log("Pinging via VPN-routed network.", "info")
-    else:
-        await log("Pinging directly (no VPN or proxy).", "info")
-
-    await log(f"Starting ping tests for {len(active_trackers)} trackers...", "step")
-    ping_results = await ping.ping_all(
-        urls=list(active_trackers),
-        no_udp=no_udp,
-        timeout=10.0,
-        proxy_url=proxy_url,
-        vpn_container=vpn_container or None,
-    )
-
-    passed  = {r.url for r in ping_results if r.up is True}
-    skipped = {r.url for r in ping_results if r.up is None}
-    tested  = active_trackers - skipped
-
-    summary.passed = len(passed)
-    await log(
-        f"{len(passed)} trackers passed ping. {len(skipped)} skipped (UDP under proxy mode).",
-        "ok",
-    )
-
-    if not passed:
-        summary.error = "No trackers survived the ping test."
-        await log(summary.error, "error")
-        return summary
-
-    # ------------------------------------------------------------------
-    # 3.5 Latency measurement
-    # ------------------------------------------------------------------
-    await log(f"Measuring latency (timeout: {config.latency_timeout_ms}ms)...", "info")
-    latency_map = await latency.measure_all(list(passed), config.latency_timeout_ms)
-    await log(f"Latency complete for {len(passed)} trackers.", "ok")
-
-    for t in active_trackers:
-        if t in passed:
-            summary.results.append({"url": t, "status": "UP",   "latency_ms": latency_map.get(t)})
-        elif t not in skipped:
-            summary.results.append({"url": t, "status": "DOWN", "latency_ms": None})
-
-    updated_history = history.record_run(summary.results, collection.trackers, config.history_days)
-
-    # ------------------------------------------------------------------
-    # 3.7 Update sleep state
-    # ------------------------------------------------------------------
-    sleep_state = sleep.update_after_run(sleep_state, tested, passed)
-    sleep.save_sleep_state(sleep_state)
-    new_counts = sleep.counts(sleep_state)
-    await log(
-        f"Sleep state saved. Sleeping: {new_counts['sleeping']} | "
-        f"Hibernating: {new_counts['hibernating']}",
-        "info",
-    )
-
-    # ------------------------------------------------------------------
-    # 4. Score trackers and select top N by score
-    # ------------------------------------------------------------------
-    await log("Scoring trackers...", "info")
-    scores = await scoring.compute_scores(
-        passed_urls=passed,
-        latency_map=latency_map,
-        history=updated_history,
-        ollama_url=env.ollama_url,
-        ollama_model=env.ollama_model,
-    )
-    scoring.save_scores(scores)
-
-    ai_note = "(AI + deterministic)" if scores and scores[0].ai_enabled else "(deterministic, AI not configured)"
-    await log(f"Scoring complete {ai_note}. {len(scores)} trackers scored.", "ok")
-
-    top_trackers = [s.url for s in scores[: config.max_trackers]]
-    trimmed = len(passed) - len(top_trackers)
-    if trimmed > 0:
-        await log(
-            f"Capped to top {len(top_trackers)} by score "
-            f"(dropped {trimmed} — max_trackers={config.max_trackers}).",
-            "info",
-        )
-    else:
-        await log(
-            f"All {len(top_trackers)} trackers within max_trackers limit ({config.max_trackers}).",
-            "info",
-        )
-
-    if top_trackers:
-        top_score = scores[0]
-        await log(
-            f"Top tracker: {top_score.url} — score {top_score.total} "
-            f"(latency {top_score.latency_ms}ms, uptime {top_score.uptime_pct}%)",
-            "info",
-        )
-
-    # ------------------------------------------------------------------
-    # 5-6. qBittorrent inject + verify
-    # ------------------------------------------------------------------
     try:
-        await inject.run_inject_pipeline(
-            qbt_url=env.qbt_url,
-            qbt_user=env.qbt_user,
-            qbt_pass=env.qbt_pass,
-            trackers=top_trackers,
-            log=log,
-        )
-    except (inject.QbtAuthError, inject.QbtConnectionError) as exc:
-        summary.error = str(exc)
-        await log(str(exc), "error")
-        return summary
+        async with qbt.QbtClient(env.qbt_url, env.qbt_user, env.qbt_pass, log) as client:
+            # --------------------------------------------------------------
+            # 1. qBittorrent — fail early if it is unreachable
+            # --------------------------------------------------------------
+            await log(f"Logging into qBittorrent at {env.qbt_url}...", "info")
+            await client.login()
+            torrents = await client.torrents()
+            public = [t for t in torrents if qbt.is_public(t)]
+            await log(f"Authenticated. {len(torrents)} torrent(s), {len(public)} public.", "ok")
+
+            if config.coverage_mode == "library":
+                hashes = qbt.sample_hashes(torrents, probe.MAX_SCRAPE_HASHES)
+            elif config.coverage_mode == "custom":
+                hashes = qbt.parse_hashes(config.coverage_hashes)[: probe.MAX_SCRAPE_HASHES]
+            else:
+                hashes = []
+            if hashes:
+                await log(f"Coverage sample: {len(hashes)} torrent hash(es) ({config.coverage_mode}).", "info")
+            else:
+                await log("Coverage not measured (no sample hashes).", "info")
+
+            # --------------------------------------------------------------
+            # 2. Collect
+            # --------------------------------------------------------------
+            sources = sources_module.load_sources()
+            async with aiohttp.ClientSession() as session:
+                collection = await collect.collect_all(
+                    session=session,
+                    tracker_urls=config.tracker_urls,
+                    github_repos=[collect.GithubRepoSource(id=r.id, url=r.url, label=r.label) for r in sources.github_repos],
+                    website_scrapes=[collect.WebsiteScrapeSource(id=s.id, url=s.url, label=s.label) for s in sources.website_scrape],
+                    manual_trackers=sources.manual,
+                    github_token=env.github_token,
+                    cache_file=CACHE_FILE,
+                    log=log,
+                )
+                blacklist = await collect.fetch_blacklist(session, config.blacklist_urls, log)
+
+            summary.fetched = len(collection.trackers)
+            if summary.fetched == 0:
+                return await fail("No trackers collected.")
+            await asyncio.to_thread(history.mark_seen, collection.source_counts)
+
+            # --------------------------------------------------------------
+            # 3. Sleep/hibernate filtering
+            # --------------------------------------------------------------
+            sleep_state = sleep.load_sleep_state()
+            dormant = sleep.get_dormant_set(sleep_state) & collection.trackers
+            active = collection.trackers - dormant
+            summary.active = len(active)
+            counts = sleep.counts({u: e for u, e in sleep_state.items() if u in collection.trackers})
+            await log(
+                f"Active: {summary.active} | Sleeping (48h): {counts['sleeping']} | Hibernating (7d): {counts['hibernating']}",
+                "info",
+            )
+            if not active:
+                await log("[OK] All trackers are sleeping or hibernating. Nothing to probe.", "ok")
+                summary.success = True
+                return summary
+
+            # --------------------------------------------------------------
+            # 4. Probe
+            # --------------------------------------------------------------
+            if vpn_container:
+                await log(f"Probing via container '{vpn_container}' (VPN-routed network).", "info")
+            elif proxy_mode:
+                await log(f"Probing via proxy: {redact_proxy_url(config.proxy_url)}", "info")
+                await log("NOTE: UDP trackers are skipped - proxies cannot tunnel UDP traffic.", "warn")
+            else:
+                await log("Probing directly (no VPN or proxy).", "info")
+
+            await log(f"Starting probe of {len(active)} trackers...", "step")
+            started = time.monotonic()
+            try:
+                results = await _probe(
+                    sorted(active), hashes, vpn_container=vpn_container, image=image,
+                    proxy_url=config.proxy_url if proxy_mode else None,
+                )
+            except docker_util.WorkerError as exc:
+                return await fail(f"Probe worker failed: {exc}. No results recorded.")
+
+            up = [r for r in results if r.up is True]
+            down = [r for r in results if r.up is False]
+            duplicates = sum(1 for r in results if r.duplicate_of)
+            skipped = sum(1 for r in results if r.up is None and not r.duplicate_of)
+            summary.passed = len(up)
+            await log(
+                f"{len(up)} up, {len(down)} down, {duplicates} duplicate(s) of another URL, "
+                f"{skipped} not probed. Took {time.monotonic() - started:.0f}s.",
+                "ok",
+            )
+            closed = sum(1 for r in up if r.open is False)
+            scraped = sum(1 for r in up if r.sampled)
+            await log(
+                f"Of the live trackers: {closed} refuse unknown torrents; "
+                f"{scraped} answered the coverage scrape.",
+                "info",
+            )
+
+            if not up:
+                # Nothing at all answered: far more likely our network than every tracker.
+                # Record nothing, penalise nothing.
+                return await fail("No tracker answered the probe.")
+
+            # --------------------------------------------------------------
+            # 5. History and sleep state
+            # --------------------------------------------------------------
+            rows = [
+                {
+                    "url": r.url, "status": "UP" if r.up else "DOWN", "latency_ms": r.latency_ms,
+                    "open": r.open, "sampled": r.sampled, "covered": r.covered, "ip": r.ip,
+                }
+                for r in results if r.up is not None
+            ]
+            await asyncio.to_thread(history.record_run, rows, config.history_days)
+            tested = {r.url for r in results if r.up is not None}
+            sleep_state = await asyncio.to_thread(sleep.apply_results, tested, {r.url for r in up})
+            new_counts = sleep.counts({u: e for u, e in sleep_state.items() if u in collection.trackers})
+            await log(
+                f"Sleep state saved. Sleeping: {new_counts['sleeping']} | Hibernating: {new_counts['hibernating']}",
+                "info",
+            )
+
+            # --------------------------------------------------------------
+            # 6. Score and select
+            # --------------------------------------------------------------
+            feedback = await qbt.gather_feedback(client, torrents)
+            await asyncio.to_thread(scoring.save_feedback, feedback, time.time())
+            stats = await asyncio.to_thread(history.tracker_stats)
+            scores = scoring.compute_scores(results, stats, feedback, prefer_udp=config.prefer_udp)
+            selected = scoring.select(
+                scores, config.max_trackers, min_score=config.min_score,
+                max_latency_ms=config.max_latency_ms, blacklist_hosts=blacklist,
+            )
+            await asyncio.to_thread(scoring.save_scores, scores)
+
+            eligible = sum(1 for s in scores if s.eligible)
+            await log(
+                f"Scored {len(scores)} live trackers: {eligible} eligible, "
+                f"{len(selected)} selected (max_trackers={config.max_trackers}).",
+                "ok",
+            )
+            for s in scores:
+                if s.selected:
+                    cov = f"{s.coverage_pct:.0f}%" if s.coverage_pct is not None else "n/a"
+                    await log(
+                        f"  {s.total:5.1f}  {s.url}  (coverage {cov}, {s.latency_ms} ms, uptime {s.uptime_pct:.0f}%)",
+                        "info",
+                    )
+
+            # --------------------------------------------------------------
+            # 7. Inject
+            # --------------------------------------------------------------
+            if len(selected) < config.min_inject:
+                current = await client.default_trackers()
+                if current:
+                    await log(
+                        f"Only {len(selected)} tracker(s) qualified (min_inject={config.min_inject}). "
+                        f"Keeping qBittorrent's current list of {len(current)} instead of shrinking it.",
+                        "warn",
+                    )
+                    summary.injected = len(current)
+                    summary.success = True
+                    await log("SCRIPT_FINISHED_SUCCESSFULLY", "ok")
+                    return summary
+                await log(
+                    f"Only {len(selected)} tracker(s) qualified, and qBittorrent has no list yet: injecting them.",
+                    "warn",
+                )
+
+            await log(f"Injecting {len(selected)} trackers as qBittorrent's default for new torrents...", "info")
+            await client.set_default_trackers(selected)
+            await asyncio.to_thread(scoring.save_injected, selected)
+            summary.injected = len(selected)
+
+            await log("Verifying...", "info")
+            try:
+                stored = set(await client.default_trackers())
+                missing = [t for t in selected if t not in stored]
+                if missing:
+                    await log(f"Verification WARNING: {len(missing)} tracker(s) not found after update.", "warn")
+                else:
+                    await log(f"[OK] Verification PASSED: {len(selected)} trackers confirmed.", "ok")
+            except (qbt.QbtConnectionError, ValueError) as exc:
+                await log(f"Verification skipped: {exc}", "warn")
+
+            if config.inject_existing != "off":
+                changed, added = await qbt.inject_existing(client, torrents, selected, config.inject_existing)
+                scope = "stalled public torrent(s)" if config.inject_existing == "stalled" else "public torrent(s)"
+                await log(f"Existing torrents: added {added} tracker entries across {changed} {scope}.", "info")
+
+    except (qbt.QbtAuthError, qbt.QbtConnectionError) as exc:
+        return await fail(str(exc))
 
     summary.success = True
     await log("SCRIPT_FINISHED_SUCCESSFULLY", "ok")

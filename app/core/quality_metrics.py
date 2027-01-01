@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-from .collect import VALID_SCHEMES
+from . import urls as urls_module
 
 PLACEHOLDER_HOST_PATTERN = re.compile(
     r"^(example|test|localhost|invalid|placeholder|changeme|yourtracker)",
@@ -93,9 +93,13 @@ def compute_metrics(
     if m.total_lines == 0:
         return m
 
-    valid_lines = [ln for ln in lines if VALID_SCHEMES.match(ln)]
+    # Only lines that survive full validation count as well-formed. IPv6 literals
+    # are valid trackers Pulsarr does not use; they count toward format, not the rest.
+    classified = [urls_module.classify(ln) for ln in lines]
+    valid_lines = [url for url, _ in classified if url]
+    ipv6_lines = sum(1 for url, reason in classified if not url and reason == urls_module.IPV6)
     m.valid_tracker_lines = len(valid_lines)
-    m.format_score = round((m.valid_tracker_lines / m.total_lines) * 100) if m.total_lines else 0
+    m.format_score = round(((m.valid_tracker_lines + ipv6_lines) / m.total_lines) * 100) if m.total_lines else 0
 
     protocol_counts: dict[str, int] = {}
     hosts_seen: set[str] = set()

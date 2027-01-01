@@ -1,9 +1,9 @@
 """
-notify.py — Pushover + webhook notifications
+notify.py — Pushover, ntfy and webhook notifications
 
-Both are optional and independent — either, both, or neither can be active.
-Controlled by AppConfig.pushover_notify / AppConfig.webhook_notify (booleans)
-plus the presence of the relevant credentials in environment variables.
+All optional and independent. Each is controlled by its AppConfig toggle
+(pushover_notify / ntfy_notify / webhook_notify) plus the presence of the
+relevant settings in environment variables.
 
 Failures to send a notification are logged but never raise — a notification
 failure must never fail the underlying trackerping/discovery run.
@@ -66,47 +66,66 @@ async def send_webhook(url: str, payload: dict) -> bool:
         return False
 
 
+async def send_ntfy(topic_url: str, token: str, title: str, message: str, high_priority: bool = False, tags: str = "") -> bool:
+    """topic_url is the full topic address, e.g. https://ntfy.sh/my-topic or a self-hosted server."""
+    if not topic_url:
+        return False
+    headers = {"Title": title, "Priority": "high" if high_priority else "default"}
+    if tags:
+        headers["Tags"] = tags
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(topic_url, data=message.encode("utf-8"), headers=headers, timeout=REQUEST_TIMEOUT) as resp:
+                if resp.status >= 400:
+                    logger.warning("ntfy send failed (HTTP %d): %s", resp.status, (await resp.text())[:200])
+                    return False
+        logger.info("ntfy sent: %s - %s", title, message)
+        return True
+    except Exception as exc:
+        logger.warning("ntfy send error: %s", exc)
+        return False
+
+
+async def _fan_out(config, env, title: str, message: str, success: bool, webhook_payload: dict) -> None:
+    if config.pushover_notify and env.pushover_user and env.pushover_token:
+        await send_pushover(env.pushover_user, env.pushover_token, title, message, 0 if success else 1)
+    if config.ntfy_notify and env.ntfy_url:
+        await send_ntfy(
+            env.ntfy_url, env.ntfy_token, title, message,
+            high_priority=not success, tags="white_check_mark" if success else "warning",
+        )
+    if config.webhook_notify and env.webhook_url:
+        await send_webhook(env.webhook_url, {**webhook_payload, "timestamp": datetime.now(timezone.utc).isoformat()})
+
+
 async def notify_run_complete(
     config, env,
     success: bool, fetched: int = 0, active: int = 0, passed: int = 0, error: str | None = None,
+    injected: int = 0,
 ) -> None:
     """
-    Fires both Pushover and webhook if configured/enabled. Never raises.
-    Called from job completion handlers regardless of whether the run succeeded,
-    failed cleanly, or crashed — not coupled to the RunSummary dataclass shape.
+    Fires every configured channel. Never raises. Called whether the run
+    succeeded, failed cleanly, or crashed.
     """
-    if config.pushover_notify and env.pushover_user and env.pushover_token:
-        title = "TrackerPing"
-        message = f"{passed}/{fetched} active. qBittorrent updated." if success else f"TrackerPing FAILED: {error}"
-        priority = 0 if success else 1
-        await send_pushover(env.pushover_user, env.pushover_token, title, message, priority)
-
-    if config.webhook_notify and env.webhook_url:
-        await send_webhook(env.webhook_url, {
-            "event": "run_complete" if success else "run_failed",
-            "success": success,
-            "fetched": fetched,
-            "active": active,
-            "passed": passed,
-            "error": error,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+    message = (
+        f"{passed} of {active} probed trackers are up ({fetched} known). {injected} set in qBittorrent."
+        if success else f"TrackerPing FAILED: {error}"
+    )
+    await _fan_out(config, env, "Pulsarr", message, success, {
+        "event": "run_complete" if success else "run_failed",
+        "success": success, "fetched": fetched, "active": active, "passed": passed,
+        "injected": injected, "error": error,
+    })
 
 
 async def notify_discovery_complete(config, env, candidate_count: int, success: bool, error: str | None) -> None:
-    if config.pushover_notify and env.pushover_user and env.pushover_token:
-        title = "Pulsarr Discovery"
-        message = (
-            f"{candidate_count} new candidate(s) pending approval." if success
-            else f"Discovery FAILED: {error}"
-        )
-        await send_pushover(env.pushover_user, env.pushover_token, title, message, 0 if success else 1)
-
-    if config.webhook_notify and env.webhook_url:
-        await send_webhook(env.webhook_url, {
-            "event": "discovery_complete" if success else "discovery_failed",
-            "success": success,
-            "candidates": candidate_count,
-            "error": error,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+    message = (
+        f"{candidate_count} candidate source(s) pending approval." if success
+        else f"Discovery FAILED: {error}"
+    )
+    await _fan_out(config, env, "Pulsarr Discovery", message, success, {
+        "event": "discovery_complete" if success else "discovery_failed",
+        "success": success, "candidates": candidate_count, "error": error,
+    })
