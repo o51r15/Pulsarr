@@ -18,6 +18,7 @@ services:
       - QBT_USER=admin
       - QBT_PASS=changeme
       # Optional:
+      # - TZ=America/New_York                   # schedules use this time zone (default UTC)
       # - GITHUB_TOKEN=
       # - PUSHOVER_USER=
       # - PUSHOVER_TOKEN=

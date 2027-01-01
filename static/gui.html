@@ -343,7 +343,7 @@
                             <option value="interval">Interval</option>
                         </select>
                     </div>
-                    <div class="field" id="schedTimeField"><label>Time (UTC, HH:MM)</label><input type="text" id="newSchedTime" value="03:00" placeholder="03:00"></div>
+                    <div class="field" id="schedTimeField"><label id="schedTimeLabel">Time (HH:MM, server time)</label><input type="text" id="newSchedTime" value="03:00" placeholder="03:00"></div>
                     <div class="field" id="schedDayField" style="display:none"><label>Day of Week</label>
                         <select id="newSchedDay">
                             <option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option>
@@ -428,7 +428,8 @@
         try {
             const res = await fetch(`${BRIDGE}/api/jobs/run/trackerping`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
             const j = await res.json();
-            if (!j.ok) throw new Error(j.error || 'Could not start');
+            if (!j.ok && !(res.status === 409 && j.job_id)) throw new Error(j.error || 'Could not start');
+            if (!j.ok) appendLog('warn', 'A run is already in progress - attached to it.');
             currentJobId = j.job_id;
             streamJob(j.job_id, onTrackerpingDone);
         } catch (err) {
@@ -452,7 +453,43 @@
             currentEventSource = null;
             onDone(job);
         });
-        es.onerror = () => { es.close(); currentEventSource = null; };
+        es.onerror = () => {
+            // Stream dropped (proxy timeout, network blip). Fall back to polling so the
+            // page never stays stuck on "Running".
+            es.close();
+            if (currentEventSource === es) currentEventSource = null;
+            pollJobUntilDone(jobId, onDone);
+        };
+    }
+
+    async function pollJobUntilDone(jobId, onDone) {
+        for (;;) {
+            try {
+                const res = await fetch(`${BRIDGE}/api/jobs/${jobId}`, { cache: 'no-store' });
+                if (res.status === 404) { onDone({ status: 'failed', summary: null }); return; }
+                const job = await res.json();
+                if (job.status !== 'running' && job.status !== 'pending') { onDone(job); return; }
+            } catch {}
+            await new Promise(r => setTimeout(r, 3000));
+        }
+    }
+
+    // A reloaded page re-attaches to a run that is still going.
+    async function attachToActiveRun() {
+        try {
+            const res = await fetch(`${BRIDGE}/api/jobs/active`, { cache: 'no-store' });
+            const active = await res.json();
+            const job = active.trackerping;
+            if (!job) return;
+            currentJobId = job.id;
+            document.getElementById('btnRun').disabled = true;
+            document.getElementById('btnStop').disabled = false;
+            document.getElementById('statStatus').textContent = 'Running';
+            document.getElementById('statStatus').style.color = 'var(--warn)';
+            setProgress('indeterminate', 'Running...');
+            clearLog();
+            streamJob(job.id, onTrackerpingDone);
+        } catch {}
     }
 
     function onTrackerpingDone(job) {
@@ -498,8 +535,7 @@
     async function abortRun() {
         if (!currentJobId) return;
         try { await fetch(`${BRIDGE}/api/jobs/${currentJobId}/abort`, { method: 'POST' }); } catch {}
-        appendLog('warn', 'Aborted by user.');
-        finishRun(false);
+        appendLog('warn', 'Abort requested...');
     }
 
     function setProgress(pct, label) {
@@ -564,7 +600,7 @@
             { key: 'PUSHOVER_USER',   val: currentConfig.pushover_user,  sensitive: true  },
             { key: 'PUSHOVER_TOKEN',  val: currentConfig.pushover_token, sensitive: true  },
             { key: 'GITHUB_TOKEN',    val: currentConfig.github_token,   sensitive: true  },
-            { key: 'WEBHOOK_URL',     val: currentConfig.webhook_url,    sensitive: false },
+            { key: 'WEBHOOK_URL',     val: currentConfig.webhook_url,    sensitive: true  },
         ];
         document.getElementById('envList').innerHTML = items.map(i => {
             const isSet = !!i.val;
@@ -614,7 +650,7 @@
     let trackerSources = { github_repos: [], website_scrape: [], manual: [] };
 
     async function loadSources() {
-        if (!currentConfig) await loadConfig();
+        await loadConfig();   // always fresh: Discovery may have added a list since this tab was last open
         document.getElementById('trackerUrls').value = (currentConfig.tracker_urls || []).join('\n');
         try {
             const res = await fetch(`${BRIDGE}/api/tracker-sources`, { cache: 'no-store' });
@@ -638,14 +674,14 @@
     function renderRepos() {
         const repos = trackerSources.github_repos || [];
         document.getElementById('repoList').innerHTML = repos.length
-            ? repos.map(r => `<div class="src-card"><span class="src-card-label">${escHtml(r.label || r.url)}</span><span class="src-card-url">${escHtml(r.url)}</span><button class="src-card-remove" onclick="removeRepo('${r.id}')">Remove</button></div>`).join('')
+            ? repos.map(r => `<div class="src-card"><span class="src-card-label">${escHtml(r.label || r.url)}</span><span class="src-card-url">${escHtml(r.url)}</span><button class="src-card-remove" data-id="${escHtml(r.id)}" onclick="removeRepo(this.dataset.id)">Remove</button></div>`).join('')
             : '<div style="font-size:12px;color:var(--muted)">No GitHub repos configured.</div>';
     }
 
     function renderScrapes() {
         const scrapes = trackerSources.website_scrape || [];
         document.getElementById('scrapeList').innerHTML = scrapes.length
-            ? scrapes.map(s => `<div class="src-card"><span class="src-card-label">${escHtml(s.label || s.url)}</span><span class="src-card-url">${escHtml(s.url)}</span><button class="src-card-remove" onclick="removeScrape('${s.id}')">Remove</button></div>`).join('')
+            ? scrapes.map(s => `<div class="src-card"><span class="src-card-label">${escHtml(s.label || s.url)}</span><span class="src-card-url">${escHtml(s.url)}</span><button class="src-card-remove" data-id="${escHtml(s.id)}" onclick="removeScrape(this.dataset.id)">Remove</button></div>`).join('')
             : '<div style="font-size:12px;color:var(--muted)">No website scrapes configured.</div>';
     }
 
@@ -769,7 +805,7 @@
             const watching = e.consecFails < 2;
             return `<div class="ts-row"><span class="ts-dot ${watching ? 'yellow' : 'red'}"></span><span class="ts-url">${escHtml(e.url)}</span><span class="ts-badge ${watching ? 'watching' : 'failing'}">${watching ? 'WATCHING' : 'FAILING'}</span><span class="ts-fails">${e.consecFails} fail(s)</span></div>`;
         };
-        const dormantRow = (url, entry) => `<div class="ts-row"><span class="ts-dot blue"></span><span class="ts-url">${escHtml(url)}</span><span class="ts-fails">${entry.failures} fail(s)</span><button class="ts-wake-btn" onclick="wakeTracker('${escHtml(url)}')">Wake</button></div>`;
+        const dormantRow = (url, entry) => `<div class="ts-row"><span class="ts-dot blue"></span><span class="ts-url">${escHtml(url)}</span><span class="ts-fails">${entry.failures} fail(s)</span><button class="ts-wake-btn" data-url="${escHtml(url)}" onclick="wakeTracker(this.dataset.url)">Wake</button></div>`;
 
         const section = (id, label, cls, items, rows) => !items.length ? '' : `<div class="ts-section" id="${id}"><div class="ts-section-header ${cls}" onclick="toggleSection('${id}')"><span>${label}</span><span class="ts-count">${items.length}</span><span class="ts-collapse-arrow">v</span></div><div class="ts-list">${rows}</div></div>`;
 
@@ -820,9 +856,9 @@
             const cJson = escHtml(JSON.stringify(c));
             return `<div class="job-card"><div class="job-card-header"><span class="job-card-name">${escHtml(c.label || c.url)}</span><span style="font-family:var(--mono);font-size:11px;color:var(--muted)">${stars}</span>
                 <div class="job-card-actions">
-                    <button class="btn btn-ghost btn-sm" onclick='previewCandidate(${cJson})'>Preview</button>
-                    <button class="btn btn-primary btn-sm" onclick='approveCandidate(${cJson})'>Add</button>
-                    <button class="btn btn-ghost btn-sm" onclick="dismissCandidate('${escHtml(c.url)}')">Dismiss</button>
+                    <button class="btn btn-ghost btn-sm" data-c="${cJson}" onclick="previewCandidate(JSON.parse(this.dataset.c))">Preview</button>
+                    <button class="btn btn-primary btn-sm" data-c="${cJson}" onclick="approveCandidate(JSON.parse(this.dataset.c))">Add</button>
+                    <button class="btn btn-ghost btn-sm" data-url="${escHtml(c.url)}" onclick="dismissCandidate(this.dataset.url)">Dismiss</button>
                 </div></div><div class="job-card-url">${escHtml(c.url)}</div></div>`;
         }).join('') : '<div class="log-empty">No candidates pending.</div>';
     }
@@ -897,11 +933,11 @@
             document.getElementById('schedList').innerHTML = schedules.length ? schedules.map(s => `
                 <div class="sched-card">
                     <span class="sched-name">${escHtml(s.name)}</span>
-                    <span class="sched-meta">${freqLabel(s)}</span>
+                    <span class="sched-meta">${escHtml(freqLabel(s))}</span>
                     <span class="sched-meta">Next: ${s.next_run ? new Date(s.next_run).toLocaleString() : '-'}</span>
-                    <span class="sched-meta">Last: ${s.last_result || 'never'}</span>
-                    <label class="toggle-row" style="padding:0"><input type="checkbox" ${s.enabled ? 'checked' : ''} onchange="toggleSchedule('${s.id}', this.checked)"> Enabled</label>
-                    <button class="btn btn-ghost btn-sm" style="color:var(--danger)" onclick="deleteSchedule('${s.id}')">Delete</button>
+                    <span class="sched-meta">Last: ${escHtml(s.last_result || 'never')}</span>
+                    <label class="toggle-row" style="padding:0"><input type="checkbox" ${s.enabled ? 'checked' : ''} data-id="${escHtml(s.id)}" onchange="toggleSchedule(this.dataset.id, this.checked)"> Enabled</label>
+                    <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-id="${escHtml(s.id)}" onclick="deleteSchedule(this.dataset.id)">Delete</button>
                 </div>
             `).join('') : '<div class="log-empty">No schedules configured.</div>';
         } catch {}
@@ -938,7 +974,7 @@
         loadSchedules();
     }
 
-    function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+    function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
     let tTimer;
     function toast(msg, type) {
         const el = document.getElementById('toast');
@@ -1032,6 +1068,11 @@
 
     loadConfig();
     restoreLastStats();
+    attachToActiveRun();
+    fetch(`${BRIDGE}/api/ping`, { cache: 'no-store' }).then(r => r.json()).then(p => {
+        const l = document.getElementById('schedTimeLabel');
+        if (l && p.timezone) l.textContent = `Time (HH:MM, ${p.timezone})`;
+    }).catch(() => {});
 </script>
 </body>
 </html>

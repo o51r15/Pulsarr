@@ -9,16 +9,21 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import List
 
 from pydantic import BaseModel, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .fsutil import atomic_write_text
+
 logger = logging.getLogger(__name__)
 
-DATA_DIR = Path("/app/data")
+# PULSARR_DATA_DIR exists for tests and bare-metal runs; in Docker it stays /app/data.
+DATA_DIR = Path(os.environ.get("PULSARR_DATA_DIR", "/app/data"))
 CONFIG_FILE = DATA_DIR / "config.json"
+DB_FILE = DATA_DIR / "pulsarr.db"
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +48,12 @@ class Env(BaseSettings):
     ollama_url:     str = ""     # e.g. http://192.168.1.x:11434 — empty disables quality assessment entirely
     ollama_model:   str = ""     # e.g. gemma4:latest — must be explicitly set, no default model assumed
     vpn_container:  str = ""     # e.g. gluetun — name of the VPN container to route pings through
+    pulsarr_image:  str = ""     # image used for worker containers; empty = the image this container runs
+
+    @field_validator("qbt_url", "ollama_url")
+    @classmethod
+    def strip_trailing_slash(cls, v: str) -> str:
+        return v.strip().rstrip("/")
 
 
 # ---------------------------------------------------------------------------
@@ -94,13 +105,21 @@ def load_app_config() -> AppConfig:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             return AppConfig.model_validate(data)
         except Exception as exc:
-            logger.warning("Could not parse config.json (%s) — using defaults.", exc)
+            # Keep the unreadable file so nothing is lost when defaults are saved over it.
+            backup = CONFIG_FILE.with_name("config.json.corrupt")
+            try:
+                os.replace(CONFIG_FILE, backup)
+            except OSError:
+                pass
+            logger.error(
+                "Could not parse config.json (%s). Using defaults; the unreadable file was kept as %s.",
+                exc, backup.name,
+            )
     return AppConfig()
 
 
 def save_app_config(config: AppConfig) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(config.model_dump_json(indent=2), encoding="utf-8")
+    atomic_write_text(CONFIG_FILE, config.model_dump_json(indent=2))
     logger.info("Config saved to %s", CONFIG_FILE)
 
 

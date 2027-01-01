@@ -1,0 +1,180 @@
+import asyncio
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import network
+from app.api import jobs
+from app.core import run as run_module
+from app.core import scheduler as sch
+from app.core.run import RunSummary
+
+
+@pytest.fixture
+def client(monkeypatch):
+    async def fake_detect(vpn_container="", image=""):
+        return {"mode": "direct", "vpn_detected": False, "vpn_container": "", "host_ip": "198.51.100.1",
+                "vpn_ip": None, "external_ip": "198.51.100.1", "ips_match": None, "verified": False,
+                "error": None, "checked_at": time.time()}
+
+    monkeypatch.setattr("app.main.detect", fake_detect)
+    monkeypatch.setattr("app.main.db.init", lambda path: None)        # keep the per-test database
+    monkeypatch.setattr("app.main.db.close", lambda: None)
+    jobs._jobs.clear()
+    jobs._active.clear()
+    from app.main import app
+    with TestClient(app) as c:
+        yield c
+
+
+def _slow_run(monkeypatch, seconds=0.4, success=True):
+    calls = []
+
+    async def fake(config, env, mode, log, on_network_info=None):
+        calls.append(1)
+        await log("started", "info")
+        await asyncio.sleep(seconds)
+        return RunSummary(fetched=3, active=3, passed=2, success=success, error=None if success else "nope")
+
+    monkeypatch.setattr(jobs, "run_trackerping", fake)
+    return calls
+
+
+def _wait(client, job_id, timeout=5):
+    end = time.time() + timeout
+    while time.time() < end:
+        j = client.get(f"/api/jobs/{job_id}").json()
+        if j["status"] not in ("pending", "running"):
+            return j
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def test_only_one_run_at_a_time(client, monkeypatch):
+    calls = _slow_run(monkeypatch)
+    first = client.post("/api/jobs/run/trackerping")
+    second = client.post("/api/jobs/run/trackerping")
+    third = client.post("/api/jobs/run/trackerping")
+    assert first.status_code == 200
+    assert second.status_code == 409 and third.status_code == 409
+    assert second.json()["job_id"] == first.json()["job_id"]            # caller can attach to the running job
+    assert client.get("/api/jobs/active").json()["trackerping"]["id"] == first.json()["job_id"]
+    job = _wait(client, first.json()["job_id"])
+    assert job["status"] == "done" and len(calls) == 1
+    assert client.get("/api/jobs/active").json() == {}
+    assert client.post("/api/jobs/run/trackerping").status_code == 200   # free again afterwards
+    hist = client.get("/api/jobs/history").json()
+    assert {h["status"] for h in hist} <= {"done", "running", "pending"} and len(hist) == 2
+
+
+def test_abort_and_abort_after_finish(client, monkeypatch):
+    _slow_run(monkeypatch, seconds=5)
+    jid = client.post("/api/jobs/run/trackerping").json()["job_id"]
+    time.sleep(0.1)
+    assert client.post(f"/api/jobs/{jid}/abort").json()["aborted"] is True
+    assert _wait(client, jid)["status"] == "aborted"
+    # aborting a finished job is a no-op
+    assert client.post(f"/api/jobs/{jid}/abort").json()["aborted"] is False
+    assert client.post("/api/jobs/nope/abort").status_code == 404
+
+
+def test_aborting_a_scheduled_run_does_not_kill_the_scheduler(client, monkeypatch):
+    _slow_run(monkeypatch, seconds=5)
+    from app.main import app
+    result = {}
+
+    async def scenario():
+        waiter = asyncio.ensure_future(jobs.trigger_scheduled_run(app.state, "nightly"))
+        await asyncio.sleep(0.1)
+        job = jobs.active_job("trackerping")
+        assert job.trigger == "schedule:nightly"
+        job.task.cancel()                       # what POST /abort does
+        result["value"] = await waiter          # the scheduler's await returns normally
+        result["waiter_cancelled"] = waiter.cancelled()
+
+    client.portal.call(scenario)
+    assert result == {"value": "aborted", "waiter_cancelled": False}
+    assert client.get("/api/ping").json()["scheduler_running"] is True
+
+
+def test_scheduled_run_is_skipped_while_one_is_running(client, monkeypatch):
+    _slow_run(monkeypatch, seconds=1)
+    from app.main import app
+    client.post("/api/jobs/run/trackerping")
+    assert client.portal.call(jobs.trigger_scheduled_run, app.state, "x") == "skipped"
+
+
+def test_schedule_toggle_keeps_everything_else(client):
+    created = client.post("/api/schedules", json={
+        "name": "Sunday deep run", "frequency": "weekly", "time": "14:30", "day_of_week": 6,
+    }).json()["schedule"]
+    sid = created["id"]
+    assert created["next_run"]
+    off = client.put(f"/api/schedules/{sid}", json={"enabled": False}).json()["schedule"]
+    assert off["next_run"] is None
+    on = client.put(f"/api/schedules/{sid}", json={"enabled": True}).json()["schedule"]
+    for key in ("name", "frequency", "time", "day_of_week"):
+        assert on[key] == created[key]
+    assert on["next_run"]
+    assert client.put(f"/api/schedules/{sid}", json={"id": "hijack", "last_result": "x"}).json()["schedule"]["id"] == sid
+    assert sch.get_schedule(sid).last_result is None
+
+
+def test_schedule_validation_and_delete(client):
+    assert client.post("/api/schedules", json={"frequency": "daily", "time": "25:99"}).status_code == 422
+    assert client.post("/api/schedules", json={"frequency": "sometimes"}).status_code == 422
+    assert client.put("/api/schedules/missing", json={"enabled": False}).status_code == 404
+    sid = client.post("/api/schedules", json={}).json()["schedule"]["id"]
+    assert client.delete(f"/api/schedules/{sid}").json() == {"ok": True}
+    assert client.delete(f"/api/schedules/{sid}").status_code == 404
+    assert client.get("/api/schedules").json() == []
+
+
+def test_config_masks_secrets(client, monkeypatch):
+    from app.config import env
+    monkeypatch.setattr(env, "webhook_url", "https://hooks.example/secret-token")
+    monkeypatch.setattr(env, "qbt_pass", "hunter2")
+    body = client.get("/api/config").text
+    assert "secret-token" not in body and "hunter2" not in body
+
+
+# --- VPN gate --------------------------------------------------------------
+
+class _Env:
+    qbt_url, qbt_user, qbt_pass = "http://qbt.invalid", "u", "p"
+    vpn_container, pulsarr_image = "gluetun", "img"
+    github_token = ollama_url = ollama_model = ""
+
+
+@pytest.mark.parametrize("host_ip, vpn_ip, vpn_error, expect", [
+    ("198.51.100.1", "198.51.100.1", None, "NOT protecting"),     # same address: VPN not in the path
+    ("198.51.100.1", None, "no such container", "could not be reached"),
+    (None, "203.0.113.9", None, "cannot be compared"),            # host IP unknown: cannot prove they differ
+])
+def test_run_refuses_to_touch_trackers_unless_vpn_is_proven(monkeypatch, host_ip, vpn_ip, vpn_error, expect):
+    from app.config import AppConfig
+
+    async def fake_host_ip(timeout=8.0):
+        return host_ip
+
+    async def fake_vpn_ip(container, image):
+        return vpn_ip, vpn_error
+
+    async def must_not_run(*a, **k):
+        raise AssertionError("contacted the network after a failed VPN check")
+
+    monkeypatch.setattr(network, "fetch_host_ip", fake_host_ip)
+    monkeypatch.setattr(network, "fetch_vpn_ip", fake_vpn_ip)
+    monkeypatch.setattr(run_module.collect, "collect_all", must_not_run)
+    monkeypatch.setattr(run_module.ping, "ping_all", must_not_run)
+    monkeypatch.setattr(run_module.latency, "measure_all", must_not_run)
+
+    lines, seen = [], {}
+
+    async def log(msg, level="info"):
+        lines.append(msg)
+
+    summary = asyncio.run(run_module.run_trackerping(AppConfig(), _Env(), "vpn", log, seen.update))
+    assert summary.success is False and expect in summary.error
+    assert seen["verified"] is False

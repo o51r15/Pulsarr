@@ -14,7 +14,7 @@ whether AI is enabled. Any Ollama failure (timeout, bad JSON, HTTP error)
 is caught and treated as AI disabled for this run — it never blocks or
 crashes the main pipeline.
 
-Scores are saved to /app/data/tracker-scores.json after each run and
+Scores are saved to the database after each run and
 served via GET /api/tracker-scores.
 """
 
@@ -24,14 +24,14 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from urllib.parse import urlparse
 
 import aiohttp
 
+from .. import db
+
 logger = logging.getLogger(__name__)
 
-SCORES_FILE = Path("/app/data/tracker-scores.json")
 OLLAMA_TIMEOUT = aiohttp.ClientTimeout(total=120)
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 MAX_PATTERN_RUNS = 30   # last N runs shown to AI as U/D pattern
@@ -240,19 +240,14 @@ async def compute_scores(
 
 
 def save_scores(scores: list[TrackerScore]) -> None:
-    try:
-        SCORES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SCORES_FILE.write_text(
-            json.dumps([asdict(s) for s in scores], indent=2), encoding="utf-8"
+    """Replace the stored scores with this run's."""
+    with db.tx() as c:
+        c.execute("DELETE FROM scores")
+        c.executemany(
+            "INSERT INTO scores(url, total, data) VALUES(?, ?, ?)",
+            [(s.url, s.total, json.dumps(asdict(s))) for s in scores],
         )
-    except Exception as exc:
-        logger.warning("Could not save tracker-scores.json: %s", exc)
 
 
 def load_scores() -> list[dict]:
-    if not SCORES_FILE.exists():
-        return []
-    try:
-        return json.loads(SCORES_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    return [json.loads(r["data"]) for r in db.query("SELECT data FROM scores ORDER BY total DESC")]

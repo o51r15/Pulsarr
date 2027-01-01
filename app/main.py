@@ -2,29 +2,28 @@
 main.py — FastAPI application entry point
 
 Startup sequence:
-  1. Run VPN detection (network.detect())
+  1. Open the database, import any v2 JSON state files (once)
   2. Load app config from /app/data/config.json
-  3. Start the internal scheduler
-  4. Mount API router
-  5. Serve static GUI
-
-Connection mode is set once at startup and never changes.
+  3. Check the network (VPN verification is repeated before every run)
+  4. Start the internal scheduler
+  5. Mount API router, serve static GUI
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 
-from .config import load_app_config, env
+from . import __version__, db, legacy_import
+from .config import DATA_DIR, DB_FILE, load_app_config, env
 from .core.scheduler import Scheduler
 from .network import detect
-from .api.jobs import trigger_scheduled_run
+from .api import jobs
 from .api.router import router
 
 logging.basicConfig(
@@ -40,31 +39,50 @@ STATIC_DIR = Path(__file__).parent.parent / "static"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # -- Startup --------------------------------------------------------------
-    logger.info("Pulsarr v2 starting up...")
+    logger.info("Pulsarr %s starting up...", __version__)
 
-    network_info = await detect(vpn_container=env.vpn_container)
-    app.state.network_info   = network_info
-    app.state.connection_mode = network_info["mode"]
+    db.init(DB_FILE)
+    legacy_import.run(DATA_DIR)
+    jobs.mark_interrupted_runs()
 
     app.state.config   = load_app_config()
     app.state.settings = env
 
-    scheduler = Scheduler(trigger_fn=lambda: trigger_scheduled_run(app.state))
+    # Placeholder until the first check completes; the check must not delay
+    # startup (it may need to pull an image or wait on a slow VPN container).
+    app.state.network_info = {
+        "mode": "vpn" if env.vpn_container else "direct",
+        "vpn_detected": bool(env.vpn_container), "vpn_container": env.vpn_container,
+        "host_ip": None, "vpn_ip": None, "external_ip": None,
+        "ips_match": None, "verified": False, "error": "Not checked yet.", "checked_at": None,
+    }
+
+    async def _initial_check() -> None:
+        try:
+            app.state.network_info = await detect(env.vpn_container, env.pulsarr_image)
+        except Exception:
+            logger.exception("Initial network check failed")
+
+    initial_check = asyncio.create_task(_initial_check(), name="pulsarr-initial-network-check")
+
+    scheduler = Scheduler(trigger_fn=lambda s: jobs.trigger_scheduled_run(app.state, s.name))
     scheduler.start()
     app.state.scheduler = scheduler
 
-    logger.info("Ready. mode=%s  external_ip=%s", network_info["mode"], network_info["external_ip"])
+    logger.info("Ready. mode=%s", app.state.network_info["mode"])
 
     yield
 
     # -- Shutdown ---------------------------------------------------------------
     scheduler.stop()
+    initial_check.cancel()
+    db.close()
     logger.info("Pulsarr shutting down.")
 
 
 app = FastAPI(
     title="Pulsarr",
-    version="2.0.0",
+    version=__version__,
     description="Automated BitTorrent tracker management for qBittorrent",
     lifespan=lifespan,
     docs_url="/api/docs",

@@ -22,17 +22,17 @@ import logging
 import random
 import socket
 import struct
-import subprocess
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
 import aiohttp
 
+from .. import docker_util
+
 logger = logging.getLogger(__name__)
 
 CONNECT_MAGIC = 0x41727101980
 MAX_CONCURRENCY = 150
-IMAGE_NAME = "ghcr.io/o51r15/pulsarr:latest"
 
 ANNOUNCE_PARAMS = {
     "info_hash": "%00" * 20,
@@ -86,7 +86,7 @@ class _UDPPingProtocol(asyncio.DatagramProtocol):
 async def _ping_udp(url: str, timeout: float) -> bool:
     p = urlparse(url)
     host = p.hostname or ""
-    port = p.port or 80
+    port = p.port or 6969
     tid = random.randint(0, 0xFFFFFFFF)
     pkt = struct.pack(">QII", CONNECT_MAGIC, 0, tid)
     try:
@@ -165,8 +165,9 @@ async def _ping_one(
 def _build_connector(proxy_url: str | None) -> aiohttp.BaseConnector:
     if proxy_url and proxy_url.startswith("socks5"):
         from aiohttp_socks import ProxyConnector
-        return ProxyConnector.from_url(proxy_url, limit=MAX_CONCURRENCY, ssl=False)
-    return aiohttp.TCPConnector(ssl=False, limit=MAX_CONCURRENCY)
+        return ProxyConnector.from_url(proxy_url, limit=MAX_CONCURRENCY, ssl=False, force_close=True)
+    # force_close: each tracker is contacted once, so keep-alive only holds sockets open.
+    return aiohttp.TCPConnector(ssl=False, limit=MAX_CONCURRENCY, force_close=True)
 
 
 async def _ping_all_inprocess(
@@ -187,7 +188,7 @@ async def _ping_all_inprocess(
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
     clean: list[PingResult] = []
-    for r, url in zip(results, urls):
+    for r, url in zip(results, urls, strict=True):
         if isinstance(r, Exception):
             clean.append(PingResult(url, False))
         else:
@@ -202,52 +203,25 @@ async def _ping_all_inprocess(
 async def _ping_all_via_container(
     urls: list[str],
     vpn_container: str,
+    image: str,
 ) -> list[PingResult]:
     """
     Delegates pinging to an ephemeral container on the VPN network namespace.
     URLs passed via stdin, JSON results returned on stdout.
-    No temp files, no volume mounts, no host path coordination needed.
+    Raises docker_util.WorkerError if the container fails: a broken worker is
+    a failed run, never "every tracker is down".
     """
+    # 150 at a time, 10 s timeout each: allow for a list that is mostly dead.
+    timeout = max(300.0, len(urls) / MAX_CONCURRENCY * 12 + 120)
+    out = await docker_util.run_in_vpn(
+        vpn_container, ["python3", "-m", "app.ping_worker"],
+        image=image, stdin="\n".join(urls), timeout=timeout,
+    )
     try:
-        loop = asyncio.get_event_loop()
-
-        def _run() -> tuple[int, str, str]:
-            r = subprocess.run(
-                [
-                    "docker", "run", "--rm", "-i",
-                    f"--network=container:{vpn_container}",
-                    IMAGE_NAME,
-                    "python3", "-m", "app.ping_worker",
-                ],
-                input="\n".join(urls),
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            return r.returncode, r.stdout, r.stderr
-
-        returncode, stdout, stderr = await loop.run_in_executor(None, _run)
-
-        if returncode != 0:
-            logger.error(
-                "Ping container exited with code %d. stderr: %s",
-                returncode, stderr[:500],
-            )
-            return [PingResult(url, False) for url in urls]
-
-        if not stdout.strip():
-            logger.error("Ping container produced no output. stderr: %s", stderr[:500])
-            return [PingResult(url, False) for url in urls]
-
-        raw = json.loads(stdout)
-        return [
-            PingResult(url=r["url"], up=r["up"], latency_ms=r.get("latency_ms"))
-            for r in raw
-        ]
-
-    except Exception as exc:
-        logger.exception("Container ping failed: %s", exc)
-        return [PingResult(url, False) for url in urls]
+        raw = json.loads(out)
+        return [PingResult(url=r["url"], up=r["up"], latency_ms=r.get("latency_ms")) for r in raw]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise docker_util.WorkerError(f"ping worker returned unreadable output: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -260,11 +234,12 @@ async def ping_all(
     timeout: float = 10.0,
     proxy_url: str | None = None,
     vpn_container: str | None = None,
+    image: str = "",
 ) -> list[PingResult]:
     """
     Pings every tracker URL. Routes through an ephemeral Docker container
     on the VPN network if vpn_container is set, otherwise runs in-process.
     """
     if vpn_container:
-        return await _ping_all_via_container(urls, vpn_container)
+        return await _ping_all_via_container(urls, vpn_container, image)
     return await _ping_all_inprocess(urls, no_udp, timeout, proxy_url)

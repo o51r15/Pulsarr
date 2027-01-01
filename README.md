@@ -53,7 +53,9 @@ environment:
   - VPN_CONTAINER=gluetun               # name of your running VPN container
 ```
 
-Pulsarr verifies at startup that the VPN is actually routing traffic by comparing the external IP seen inside the VPN container against its own. If they match, runs are aborted until the VPN is confirmed working. Both IPs are shown on the Config tab.
+Before **every run**, Pulsarr compares the public IP seen from inside the VPN container against its own public IP. The run only proceeds when both are known and they differ. If the VPN container is unreachable, has no connectivity, or shows the same address as the host, the run is aborted before any tracker is contacted. Both IPs are shown on the Config tab.
+
+In VPN mode every connection to a tracker (DNS lookup, ping, latency) is made from inside the VPN container's network. Source lists (GitHub, list URLs) and qBittorrent itself are reached directly.
 
 > The Docker socket mount (`/var/run/docker.sock`) is required — it is how Pulsarr spawns the ephemeral ping container on the VPN network.
 
@@ -66,7 +68,9 @@ Pulsarr verifies at startup that the VPN is actually routing traffic by comparin
 | `QBT_URL` | Yes | qBittorrent Web UI URL, e.g. `http://192.168.1.x:8080` |
 | `QBT_USER` | Yes | qBittorrent username |
 | `QBT_PASS` | Yes | qBittorrent password |
-| `VPN_CONTAINER` | No | Name of your VPN container (e.g. `gluetun`). Routes all pings through it. |
+| `VPN_CONTAINER` | No | Name of your VPN container (e.g. `gluetun`). Routes all tracker traffic through it. |
+| `TZ` | No | Time zone for schedules, e.g. `America/New_York`. Defaults to UTC. |
+| `PULSARR_IMAGE` | No | Image used for the short-lived worker containers in VPN mode. Defaults to the image Pulsarr itself is running. |
 | `GITHUB_TOKEN` | No | GitHub personal access token. Raises the API rate limit for tracker source discovery. |
 | `PUSHOVER_USER` | No | Pushover user key — enables push notifications on run completion. |
 | `PUSHOVER_TOKEN` | No | Pushover API token. Required alongside `PUSHOVER_USER`. |
@@ -86,7 +90,7 @@ Each run goes through these steps:
 2. **Filter** — skips trackers currently in sleep or hibernate state (progressive backoff: trackers that repeatedly fail get parked for 48h, then 7 days)
 3. **Ping** — tests every active tracker for liveness using the correct protocol per URL scheme (UDP BitTorrent connect, HTTP/HTTPS announce, WebSocket)
 4. **Latency** — measures TCP latency for every tracker that passed
-5. **Inject** — logs into qBittorrent and sets the working tracker list as the global default (applied to all torrents automatically)
+5. **Inject** — logs into qBittorrent and sets the best trackers as its "automatically add these trackers to new downloads" list. Torrents added after that get them; existing torrents are not changed.
 
 Runs can be triggered manually or scheduled from the Scheduler tab (daily, weekly, hourly, or a fixed interval — no cron required).
 
@@ -112,12 +116,11 @@ Everything is stored in your mounted `./data` directory:
 ```
 data/
 ├── config.json               Settings (editable from the GUI)
-├── sources.json              Configured tracker sources
-├── tracker-source-cache.json GitHub SHA cache (avoids redundant API calls)
-├── tracker-history.json      7-day per-tracker run history
-├── tracker-sleep.json        Sleep/hibernate state
-└── schedules.json            Scheduled run definitions
+├── pulsarr.db                Sources, schedules, run log, per-tracker history, sleep state, scores
+└── tracker-source-cache.json GitHub SHA cache (avoids redundant API calls)
 ```
+
+Upgrading from 2.x: on first start the old JSON files (`tracker-sources.json`, `schedules.json`, `tracker-history.json`, `tracker-sleep.json`, `tracker-scores.json`) are imported into `pulsarr.db` and renamed to `*.imported`. Nothing is deleted.
 
 Back this directory up to preserve your sources and history.
 

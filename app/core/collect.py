@@ -7,8 +7,8 @@ Gathers tracker URLs from all configured sources:
   - Website scrapes (regex extraction)
   - Manual entries
 
-All sources are deduplicated case-insensitively into a single set.
-IPv6-only trackers and trailing junk characters are filtered/cleaned.
+Every URL is validated and normalized by urls.classify() before it leaves
+this module; malformed lines and IPv6 literals are counted and dropped.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import json
 import logging
 import re
 import socket
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -26,17 +25,42 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from . import urls as urls_module
+from .. import docker_util
+from ..fsutil import atomic_write_text
+
 logger = logging.getLogger(__name__)
 
 VALID_SCHEMES = re.compile(r"^(https?|udp|wss?)://", re.IGNORECASE)
-IPV6_PATTERN = re.compile(r"^(udp|https?|wss?)://\[", re.IGNORECASE)
-TRAILING_JUNK = re.compile(r"[\"'\\]+$")
 SCRAPE_PATTERN = re.compile(
     r"""(?:udp|https?|wss?)://[a-zA-Z0-9._\-\[\]]+:\d+(?:/[^\s"'<>]*)?""",
     re.IGNORECASE,
 )
 
-DEFAULT_USER_AGENT = "Pulsarr/2.0"
+DEFAULT_USER_AGENT = "Pulsarr/3.0"
+MAX_SOURCE_BYTES = 5_000_000   # no tracker list is anywhere near this; caps a hostile or broken source
+
+
+class SourceError(Exception):
+    pass
+
+
+async def fetch_text(
+    session: aiohttp.ClientSession,
+    url: str,
+    timeout: float = 15,
+    headers: dict | None = None,
+) -> str:
+    """GET a source URL. Raises SourceError on a non-200 status; reads at most MAX_SOURCE_BYTES."""
+    async with session.get(
+        url,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+        headers=headers or {"User-Agent": DEFAULT_USER_AGENT},
+    ) as resp:
+        if resp.status != 200:
+            raise SourceError(f"HTTP {resp.status}")
+        raw = await resp.content.read(MAX_SOURCE_BYTES)
+        return raw.decode(resp.charset or "utf-8", errors="ignore")
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +86,7 @@ class CollectionResult:
     trackers: set[str] = field(default_factory=set)
     counts: dict[str, int] = field(default_factory=dict)   # per-source counts for logging
     ipv6_filtered: int = 0
+    invalid_filtered: int = 0
 
 
 LogFn = Callable[[str, str], Awaitable[None]]   # async (message, level) -> None
@@ -80,12 +105,7 @@ async def fetch_raw_lists(
     await log(f"Step 1a: Downloading {len(urls)} raw list URL(s)...", "info")
     for url in urls:
         try:
-            async with session.get(
-                url,
-                timeout=aiohttp.ClientTimeout(total=15),
-                headers={"User-Agent": DEFAULT_USER_AGENT},
-            ) as resp:
-                text = await resp.text(errors="ignore")
+            text = await fetch_text(session, url)
             lines = [
                 ln.strip() for ln in text.split("\n")
                 if ln.strip() and VALID_SCHEMES.match(ln.strip())
@@ -93,7 +113,7 @@ async def fetch_raw_lists(
             found.update(lines)
             await log(f"  {len(lines)} from: {url}", "info")
         except Exception as exc:
-            await log(f"  Failed: {url} ({exc})", "warn")
+            await log(f"  Failed: {url} ({type(exc).__name__}: {exc})", "warn")
     return found
 
 
@@ -195,10 +215,7 @@ async def fetch_github_repos(
         repo_trackers: set[str] = set()
         for file_url in txt_files:
             try:
-                async with session.get(
-                    file_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    text = await resp.text(errors="ignore")
+                text = await fetch_text(session, file_url, timeout=10, headers=headers)
                 lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
                 tracker_lines = [ln for ln in lines if VALID_SCHEMES.match(ln)]
                 if lines and len(tracker_lines) >= 5 and len(tracker_lines) / len(lines) > 0.5:
@@ -210,8 +227,7 @@ async def fetch_github_repos(
         await log(f"  {len(repo_trackers)} from: {label}", "info")
 
     try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        atomic_write_text(cache_file, json.dumps(cache, indent=2))
     except Exception as exc:
         logger.warning("Could not save GitHub cache: %s", exc)
 
@@ -236,52 +252,23 @@ async def fetch_website_scrapes(
 
     for site in sites:
         try:
-            async with session.get(
-                site.url,
-                timeout=aiohttp.ClientTimeout(total=15),
-                headers={"User-Agent": DEFAULT_USER_AGENT},
-            ) as resp:
-                text = await resp.text(errors="ignore")
+            text = await fetch_text(session, site.url)
             matches = {m.rstrip("/") for m in SCRAPE_PATTERN.findall(text)}
             found.update(matches)
             label = site.label or site.url
             await log(f"  {len(matches)} from: {label}", "info")
         except Exception as exc:
-            await log(f"  Scrape failed ({site.url}): {exc}", "warn")
+            await log(f"  Scrape failed ({site.url}): {type(exc).__name__}: {exc}", "warn")
 
     return found
 
 
 # ---------------------------------------------------------------------------
-# Cleanup helpers
-# ---------------------------------------------------------------------------
-
-def clean_trackers(trackers: set[str]) -> tuple[set[str], int]:
-    """
-    Removes IPv6-only trackers and trailing junk characters
-    (stray quotes/backslashes scraped from poorly-formatted sources).
-    Returns (cleaned_set, ipv6_filtered_count).
-    """
-    cleaned: set[str] = set()
-    ipv6_count = 0
-
-    for t in trackers:
-        if IPV6_PATTERN.match(t):
-            ipv6_count += 1
-            continue
-        fixed = TRAILING_JUNK.sub("", t)
-        if VALID_SCHEMES.match(fixed):
-            cleaned.add(fixed)
-
-    return cleaned, ipv6_count
-
-
-# ---------------------------------------------------------------------------
-# Hostname resolution and IP-level deduplication
+# Hostname resolution and deduplication
 # ---------------------------------------------------------------------------
 
 # Default port assumptions when none is specified in the URL
-_DEFAULT_PORT = {"udp": 6969, "http": 80, "https": 443, "ws": 80, "wss": 443}
+_DEFAULT_PORT = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
 # Lower number = preferred when picking one URL from a duplicate group
 _PROTO_PRIORITY = {"udp": 0, "http": 1, "https": 2, "ws": 3, "wss": 4}
@@ -305,129 +292,101 @@ async def _resolve_ip(host: str, loop, timeout: float = 5.0) -> str | None:
 async def _resolve_all_via_container(
     urls: set[str],
     vpn_container: str,
+    image: str,
 ) -> list[tuple[str, str | None]]:
     """
     Resolves tracker hostnames inside an ephemeral container sharing the VPN
     network namespace so DNS queries exit through the tunnel.
-    Returns list of (url, ip_or_none). Falls back to (url, None) on any failure.
+    Raises docker_util.WorkerError if the container fails.
     """
-    from .ping import IMAGE_NAME
-
-    try:
-        loop = asyncio.get_event_loop()
-
-        def _run() -> tuple[int, str, str]:
-            r = subprocess.run(
-                [
-                    "docker", "run", "--rm", "-i",
-                    f"--network=container:{vpn_container}",
-                    IMAGE_NAME,
-                    "python3", "-m", "app.dns_worker",
-                ],
-                input="\n".join(urls),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            return r.returncode, r.stdout, r.stderr
-
-        returncode, stdout, stderr = await loop.run_in_executor(None, _run)
-
-        if returncode != 0:
-            logger.error(
-                "DNS container exited with code %d. stderr: %s",
-                returncode, stderr[:500],
-            )
-            return [(url, None) for url in urls]
-
-        if not stdout.strip():
-            logger.error("DNS container produced no output. stderr: %s", stderr[:500])
-            return [(url, None) for url in urls]
-
-        raw = json.loads(stdout)
-        return [(item["url"], item.get("ip")) for item in raw]
-
-    except Exception as exc:
-        logger.warning("Container DNS resolution failed: %s", exc)
-        return [(url, None) for url in urls]
+    out = await docker_util.run_in_vpn(
+        vpn_container, ["python3", "-m", "app.dns_worker"],
+        image=image, stdin="\n".join(urls), timeout=180,
+    )
+    return [(item["url"], item.get("ip")) for item in json.loads(out)]
 
 
 async def resolve_and_deduplicate(
     urls: set[str],
     log: LogFn,
     vpn_container: str = "",
+    image: str = "",
+    resolve: bool = True,
     concurrency: int = 50,
 ) -> set[str]:
     """
-    Resolves each tracker's hostname to an IP address and removes entries
-    where multiple URLs resolve to the same (IP, port) — true duplicates
-    that would ping the same physical server twice.
+    Removes URLs that point at the same tracker.
 
-    Selection when duplicates exist: UDP preferred over HTTP/HTTPS; ties
-    broken by shorter URL.
+    UDP trackers are grouped by (IP, port): different hostnames on one address
+    are the same server. HTTP-family trackers are grouped by (hostname, port)
+    only, because many unrelated trackers share one CDN or shared-host IP and
+    are told apart by hostname.
 
-    URLs that fail DNS resolution are kept and deduplicated only against
-    other URLs with the identical hostname:port, so a resolution failure
-    never causes a tracker to be silently dropped.
+    Selection within a group: UDP preferred, then the shorter URL.
+
+    Where the lookups run:
+      vpn_container set  -> inside the VPN container (DNS leaves through the tunnel)
+      resolve=False      -> no lookups at all (proxy mode: nothing may go direct)
+      otherwise          -> in-process
+
+    A failed lookup never drops a tracker; it is grouped by hostname instead.
     """
-    await log(f"Resolving hostnames and checking for IP-level duplicates ({len(urls)} trackers)...", "info")
+    udp_urls = {u for u in urls if u.startswith("udp://")}
+    await log(f"Checking {len(urls)} trackers for duplicates...", "info")
 
-    loop = asyncio.get_event_loop()
-    sem = asyncio.Semaphore(concurrency)
-
-    # Parse scheme/host/port for every URL up front
     meta: dict[str, tuple[str, str, int]] = {}
     for url in urls:
         p = urlparse(url)
         scheme = p.scheme.lower()
-        host   = p.hostname or ""
-        port   = p.port or _DEFAULT_PORT.get(scheme, 80)
-        meta[url] = (scheme, host, port)
+        meta[url] = (scheme, p.hostname or "", p.port or _DEFAULT_PORT.get(scheme, 80))
 
-    async def _resolve_one(url: str) -> tuple[str, str | None]:
-        _, host, _ = meta[url]
-        if not host:
-            return url, None
-        async with sem:
-            ip = await _resolve_ip(host, loop)
-        return url, ip
+    resolved: dict[str, str | None] = {}
+    if not resolve:
+        await log("  Hostname lookups skipped in proxy mode; deduplicating by hostname only.", "info")
+    elif vpn_container and udp_urls:
+        await log(f"  Resolving {len(udp_urls)} UDP hostnames through VPN container '{vpn_container}'...", "info")
+        try:
+            resolved = dict(await _resolve_all_via_container(udp_urls, vpn_container, image))
+        except (docker_util.WorkerError, ValueError, KeyError, TypeError) as exc:
+            await log(f"  DNS worker failed ({exc}). Deduplicating by hostname only this run.", "warn")
+    elif udp_urls:
+        loop = asyncio.get_running_loop()
+        sem = asyncio.Semaphore(concurrency)
 
-    if vpn_container:
-        await log(f"Routing DNS through VPN container '{vpn_container}'...", "info")
-        resolved = await _resolve_all_via_container(urls, vpn_container)
-    else:
-        resolved = await asyncio.gather(*[_resolve_one(u) for u in urls])
+        async def _one(url: str) -> tuple[str, str | None]:
+            async with sem:
+                return url, await _resolve_ip(meta[url][1], loop)
 
-    # Group by (ip, port) for resolved URLs, (hostname, port) for unresolved.
-    # Unresolved URLs are only deduped against identical hostname:port strings.
+        resolved = dict(await asyncio.gather(*[_one(u) for u in udp_urls]))
+
     groups: dict[tuple, list[str]] = {}
-    for url, ip in resolved:
-        _, host, port = meta[url]
-        key = ("ip", ip, port) if ip else ("host", host, port)
+    for url in urls:
+        scheme, host, port = meta[url]
+        ip = resolved.get(url) if scheme == "udp" else None
+        if ip:
+            key = ("udp-ip", ip, port)
+        elif scheme == "udp":
+            key = ("udp-host", host, port)
+        else:
+            # ws/wss and http/https on one host:port are the same listener
+            key = ("web", host, port, p_path(url))
         groups.setdefault(key, []).append(url)
 
     kept: set[str] = set()
-    total_dupes = 0
-
     for group_urls in groups.values():
-        if len(group_urls) == 1:
-            kept.add(group_urls[0])
-            continue
-        # Pick best: lowest protocol priority, then shortest URL as tiebreak
-        best = min(group_urls, key=lambda u: (_PROTO_PRIORITY.get(meta[u][0], 9), len(u)))
-        kept.add(best)
-        total_dupes += len(group_urls) - 1
+        kept.add(min(group_urls, key=lambda u: (_PROTO_PRIORITY.get(meta[u][0], 9), len(u), u)))
 
-    if total_dupes > 0:
-        await log(
-            f"Removed {total_dupes} duplicate tracker(s) resolving to the same IP:port. "
-            f"{len(kept)} remain.",
-            "info",
-        )
+    dupes = len(urls) - len(kept)
+    if dupes:
+        await log(f"Removed {dupes} duplicate tracker(s). {len(kept)} remain.", "info")
     else:
-        await log(f"No IP-level duplicates found. {len(kept)} trackers ready.", "info")
-
+        await log(f"No duplicates found. {len(kept)} trackers ready.", "info")
     return kept
+
+
+def p_path(url: str) -> str:
+    """Announce path with a trailing slash ignored, for duplicate grouping."""
+    return urlparse(url).path.rstrip("/")
 
 
 # ---------------------------------------------------------------------------
@@ -465,19 +424,21 @@ async def collect_all(
 
     if manual_trackers:
         before_manual = len(result.trackers)
-        valid_manual = {t for t in manual_trackers if VALID_SCHEMES.match(t)}
-        result.trackers.update(valid_manual)
+        result.trackers.update(manual_trackers)
         await log(f"Step 1d: {len(result.trackers) - before_manual} manual trackers added.", "info")
     else:
         await log("Step 1d: No manual trackers configured.", "info")
 
-    cleaned, ipv6_count = clean_trackers(result.trackers)
-    result.trackers = cleaned
-    result.ipv6_filtered = ipv6_count
+    raw_count = len(result.trackers)
+    result.trackers, result.ipv6_filtered, result.invalid_filtered = urls_module.normalize_many(result.trackers)
 
+    if result.invalid_filtered:
+        await log(
+            f"  Dropped {result.invalid_filtered} malformed URL(s) out of {raw_count} collected.", "warn"
+        )
     await log(
         f"[OK] Collection complete: {len(result.trackers)} unique trackers. "
-        f"IPv6-only filtered: {ipv6_count}.",
+        f"IPv6-only filtered: {result.ipv6_filtered}.",
         "ok",
     )
 

@@ -14,9 +14,8 @@ namespace (--network=container:<vpn_container>) so all DNS queries exit
 through the VPN tunnel automatically — the same guarantee that ping_worker
 provides for connectivity checks.
 
-Synchronous resolution is intentional here: we're already inside an
-ephemeral single-purpose container and the overhead of asyncio for a
-batch of sequential getaddrinfo calls is not worth the complexity.
+Lookups run on a thread pool: a handful of hostnames with slow-failing DNS
+must not hold up the rest of the list.
 """
 
 from __future__ import annotations
@@ -24,7 +23,11 @@ from __future__ import annotations
 import json
 import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
+
+
+WORKERS = 64
 
 
 def _resolve(host: str) -> str | None:
@@ -43,12 +46,16 @@ def main() -> None:
         print("[]", flush=True)
         return
 
-    results = []
-    for url in urls:
-        p = urlparse(url)
-        host = p.hostname or ""
-        ip = _resolve(host) if host else None
-        results.append({"url": url, "ip": ip})
+    def _host(url: str) -> str:
+        try:
+            return urlparse(url).hostname or ""
+        except ValueError:
+            return ""
+
+    hosts = sorted({h for h in map(_host, urls) if h})
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        ips = dict(zip(hosts, pool.map(_resolve, hosts), strict=True))
+    results = [{"url": url, "ip": ips.get(_host(url))} for url in urls]
 
     print(json.dumps(results), flush=True)
 

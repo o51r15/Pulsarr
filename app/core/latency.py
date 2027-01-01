@@ -20,7 +20,15 @@ class LatencyResult:
     latency_ms: int | None   # None if connection failed
 
 
-async def _measure_one(url: str, timeout_s: float) -> LatencyResult:
+MAX_CONCURRENCY = 150
+
+
+async def _measure_one(url: str, timeout_s: float, sem: asyncio.Semaphore) -> LatencyResult:
+    async with sem:
+        return await _connect(url, timeout_s)
+
+
+async def _connect(url: str, timeout_s: float) -> LatencyResult:
     p = urlparse(url)
     host = p.hostname
     port = p.port or (443 if p.scheme in ("https", "wss") else 80)
@@ -47,11 +55,12 @@ async def _measure_one(url: str, timeout_s: float) -> LatencyResult:
 async def measure_all(urls: list[str], timeout_ms: int = 3000) -> dict[str, int | None]:
     """Returns a dict of url -> latency_ms (None if unreachable)."""
     timeout_s = timeout_ms / 1000.0
-    tasks = [_measure_one(url, timeout_s) for url in urls]
+    sem = asyncio.Semaphore(MAX_CONCURRENCY)
+    tasks = [_measure_one(url, timeout_s, sem) for url in urls]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     out: dict[str, int | None] = {}
-    for r, url in zip(results, urls):
+    for r, url in zip(results, urls, strict=True):
         if isinstance(r, Exception):
             out[url] = None
         else:

@@ -1,89 +1,120 @@
 """
-history.py — Per-tracker run history with 7-day retention
+history.py — Per-tracker probe history
 
-Stores results from every run, keyed by tracker URL. Each entry holds a list
-of timestamped (status, latency_ms) results. Entries older than
-config.history_days are pruned on every write. Trackers no longer present in
-the current pool are removed entirely (stale key pruning).
+Every run appends one row per probed tracker to probe_results. Rows older
+than config.history_days are deleted. A tracker that stops appearing in the
+sources keeps its history until it has been absent for the whole retention
+window, so a source that is briefly unreachable does not erase anything.
 """
 
 from __future__ import annotations
 
-import json
-import logging
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import time
+from datetime import datetime, timezone
 
-logger = logging.getLogger(__name__)
-
-HISTORY_FILE = Path("/app/data/tracker-history.json")
+from .. import db
 
 
-def load_history() -> dict:
-    if not HISTORY_FILE.exists():
-        return {"meta": {"last_run": None, "total_runs": 0}, "trackers": {}}
-    try:
-        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-    except Exception as exc:
-        logger.warning("Could not read tracker-history.json: %s", exc)
-        return {"meta": {"last_run": None, "total_runs": 0}, "trackers": {}}
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
-def save_history(history: dict) -> None:
-    try:
-        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        HISTORY_FILE.write_text(json.dumps(history, indent=2), encoding="utf-8")
-    except Exception as exc:
-        logger.warning("Could not save tracker-history.json: %s", exc)
+def mark_seen(urls: set[str], now: float | None = None) -> None:
+    """Record that these trackers are in the current source pool."""
+    now = now or time.time()
+    with db.tx() as c:
+        c.executemany(
+            "INSERT INTO trackers(url, first_seen, last_seen) VALUES(?, ?, ?) "
+            "ON CONFLICT(url) DO UPDATE SET last_seen = excluded.last_seen",
+            [(u, now, now) for u in urls],
+        )
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES('last_collect', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (repr(now),),
+        )
 
 
-def record_run(
-    results: list[dict],          # [{url, status, latency_ms}, ...]
-    known_trackers: set[str],     # current full tracker pool — for stale key pruning
-    history_days: int = 7,
-) -> dict:
+def known_trackers() -> set[str]:
+    """Trackers present in the most recent collection."""
+    last = db.get_meta("last_collect")
+    if last is None:
+        return set()
+    return {r["url"] for r in db.query("SELECT url FROM trackers WHERE last_seen >= ?", (float(last),))}
+
+
+def record_run(results: list[dict], history_days: int = 7, now: float | None = None) -> None:
     """
-    Appends this run's results to history, prunes entries older than
-    history_days, and removes trackers no longer in known_trackers.
-    Returns the updated history dict (also written to disk).
+    results: [{url, status: "UP" | "DOWN", latency_ms}, ...] for trackers probed this run.
+    Appends them, then prunes anything past the retention window.
     """
-    history = load_history()
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=history_days)
+    now = now or time.time()
+    cutoff = now - history_days * 86400
+    with db.tx() as c:
+        ids = {
+            r["url"]: r["id"]
+            for r in c.execute("SELECT id, url FROM trackers").fetchall()
+        }
+        rows = []
+        for r in results:
+            tid = ids.get(r["url"])
+            if tid is None:
+                cur = c.execute(
+                    "INSERT INTO trackers(url, first_seen, last_seen) VALUES(?, ?, ?)",
+                    (r["url"], now, now),
+                )
+                tid = cur.lastrowid
+            rows.append((tid, now, 1 if r["status"] == "UP" else 0, r.get("latency_ms")))
+        c.executemany(
+            "INSERT OR REPLACE INTO probe_results(tracker_id, ts, up, latency_ms) VALUES(?, ?, ?, ?)",
+            rows,
+        )
+        c.execute("DELETE FROM probe_results WHERE ts < ?", (cutoff,))
+        # Trackers gone from every source for the whole window: forget them entirely.
+        c.execute(
+            "DELETE FROM sleep WHERE url IN (SELECT url FROM trackers WHERE last_seen < ?)", (cutoff,)
+        )
+        c.execute(
+            "DELETE FROM scores WHERE url IN (SELECT url FROM trackers WHERE last_seen < ?)", (cutoff,)
+        )
+        c.execute("DELETE FROM trackers WHERE last_seen < ?", (cutoff,))
+        total = c.execute("SELECT value FROM meta WHERE key = 'total_runs'").fetchone()
+        n = int(total["value"]) + 1 if total else 1
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES('total_runs', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(n),),
+        )
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES('last_run', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_iso(now),),
+        )
 
-    history["meta"]["last_run"] = now.isoformat()
-    history["meta"]["total_runs"] = int(history["meta"].get("total_runs", 0)) + 1
 
-    trackers = history.get("trackers", {})
-
-    for r in results:
-        url = r["url"]
-        entry = {"ts": now.isoformat(), "status": r["status"], "latency_ms": r.get("latency_ms")}
-        runs = trackers.get(url, {}).get("runs", [])
-        runs.insert(0, entry)
-        trackers[url] = {"runs": runs}
-
-    # Prune entries older than cutoff, and drop trackers with no remaining runs
-    pruned_trackers = {}
-    for url, data in trackers.items():
-        if url not in known_trackers:
-            continue   # stale key — tracker no longer in current pool
-        fresh_runs = [
-            run for run in data.get("runs", [])
-            if _safe_parse(run.get("ts")) and _safe_parse(run["ts"]) > cutoff
-        ]
-        if fresh_runs:
-            pruned_trackers[url] = {"runs": fresh_runs}
-
-    history["trackers"] = pruned_trackers
-    save_history(history)
-    return history
-
-
-def _safe_parse(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts)
-    except ValueError:
-        return None
+def load_history(current_pool_only: bool = True) -> dict:
+    """
+    History in the shape the GUI and scoring consume:
+      {"meta": {"last_run", "total_runs"}, "trackers": {url: {"runs": [newest first]}}}
+    """
+    last_collect = db.get_meta("last_collect")
+    where, params = "", ()
+    if current_pool_only and last_collect is not None:
+        where, params = "WHERE t.last_seen >= ?", (float(last_collect),)
+    rows = db.query(
+        f"SELECT t.url, p.ts, p.up, p.latency_ms FROM probe_results p "
+        f"JOIN trackers t ON t.id = p.tracker_id {where} ORDER BY t.url, p.ts DESC",
+        params,
+    )
+    trackers: dict[str, dict] = {}
+    for r in rows:
+        trackers.setdefault(r["url"], {"runs": []})["runs"].append(
+            {"ts": _iso(r["ts"]), "status": "UP" if r["up"] else "DOWN", "latency_ms": r["latency_ms"]}
+        )
+    return {
+        "meta": {
+            "last_run": db.get_meta("last_run"),
+            "total_runs": int(db.get_meta("total_runs", "0") or 0),
+        },
+        "trackers": trackers,
+    }
