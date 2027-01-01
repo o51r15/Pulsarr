@@ -8,6 +8,7 @@ A self-hosted tracker manager for qBittorrent: it collects public BitTorrent tra
 
 Adding every tracker you can find makes a torrent client slower, not faster. Pulsarr gives qBittorrent a short list instead, and refreshes it on a schedule.
 
+[![Latest release](https://img.shields.io/github/v/release/o51r15/Pulsarr?color=00d4ff)](https://github.com/o51r15/Pulsarr/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-00d4ff.svg)](LICENSE)
 [![Tests](https://github.com/o51r15/Pulsarr/actions/workflows/test.yml/badge.svg)](https://github.com/o51r15/Pulsarr/actions/workflows/test.yml)
 
@@ -110,6 +111,8 @@ docker compose pull
 docker compose up -d
 ```
 
+`latest` follows the newest build. To stay on a release, put its number in the compose file instead, for example `ghcr.io/o51r15/pulsarr:3.0.0`.
+
 Coming from version 2? Your sources, schedules and history are brought over the first time version 3 starts. [Upgrading from 2.x](https://github.com/o51r15/Pulsarr/wiki/Upgrading-from-2.x) has the details.
 
 ### If it doesn't start
@@ -175,7 +178,7 @@ The [wiki](https://github.com/o51r15/Pulsarr/wiki) has the rest, including the s
 
 ## Requirements
 
-- Docker with Docker Compose, on a 64-bit PC, server or NAS
+- Docker with Docker Compose, on a 64-bit PC, server or NAS, or a 64-bit ARM board such as a Raspberry Pi 4 or 5
 - qBittorrent with the Web UI on. Pulsarr is tested with qBittorrent 5.0. On a version that doesn't say whether a torrent is private, Pulsarr still sets the default tracker list, but leaves existing torrents alone and doesn't sample your library
 - Very little memory: under 200 MB
 
