@@ -25,6 +25,29 @@ from . import jobs as job_router
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+# Error replies never carry the text of an exception: that text can hold paths,
+# addresses or other internals. The detail goes to the container log instead.
+
+def _invalid(exc: Exception) -> JSONResponse:
+    logger.warning("Rejected request body: %s", exc)
+    return JSONResponse(
+        {"ok": False, "error": "One or more values are not valid. The container log has the details."},
+        status_code=422,
+    )
+
+
+def _fetch_error(exc: Exception) -> str:
+    from ..core.collect import RefusedAddress, SourceError
+    if isinstance(exc, RefusedAddress):
+        return ("Pulsarr does not fetch from that address. Sources must be http or https, "
+                "without a user name or password, and not on localhost or a link-local address.")
+    if isinstance(exc, SourceError):
+        return "Failed to fetch URL: the server did not answer with the list (not HTTP 200)."
+    if isinstance(exc, asyncio.TimeoutError):
+        return "Failed to fetch URL: timed out."
+    return "Failed to fetch URL: could not connect."
 router.include_router(job_router.router, prefix="/jobs", tags=["jobs"])
 
 
@@ -116,7 +139,7 @@ async def post_config(request: Request):
     try:
         config = AppConfig.model_validate(body)
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return _invalid(exc)
 
     save_app_config(config)
     request.app.state.config = config
@@ -300,7 +323,8 @@ async def preview_candidate(request: Request):
         async with aiohttp.ClientSession() as session:
             content = await fetch_text(session, url)
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": f"Failed to fetch URL: {type(exc).__name__}: {exc}"}, status_code=502)
+        logger.info("Preview fetch failed for a candidate source: %s: %s", type(exc).__name__, exc)
+        return JSONResponse({"ok": False, "error": _fetch_error(exc)}, status_code=502)
 
     if source_type == "website_scrape":
         candidates = SCRAPE_PATTERN.findall(content)
@@ -352,7 +376,7 @@ async def approve_candidate(request: Request):
     try:
         candidate = sources_module.DiscoveryCandidate.model_validate(candidate_data)
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return _invalid(exc)
 
     if candidate.source_type == "raw_list":
         # Raw list URLs live in AppConfig.tracker_urls
@@ -403,7 +427,7 @@ async def create_schedule(request: Request):
     try:
         new_schedule = scheduler_module.Schedule.model_validate(body)
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return _invalid(exc)
 
     scheduler_module.save_schedule(scheduler_module.with_next_run(new_schedule))
     return {"ok": True, "schedule": new_schedule.model_dump()}
@@ -428,7 +452,7 @@ async def update_schedule(schedule_id: str, request: Request):
     try:
         updated = scheduler_module.Schedule.model_validate({**existing.model_dump(), **body})
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return _invalid(exc)
 
     # Timing may have changed: recompute next_run from now.
     scheduler_module.save_schedule(scheduler_module.with_next_run(updated))

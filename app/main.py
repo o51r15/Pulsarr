@@ -16,6 +16,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import hashlib
 import hmac
 
 from fastapi import FastAPI, Request
@@ -106,10 +107,19 @@ def _key_ok(candidate: str | None) -> bool:
     return bool(candidate) and hmac.compare_digest(candidate.encode(), env.pulsarr_api_key.encode())
 
 
+def _cookie_token() -> str:
+    """What the browser cookie holds: derived from the key, so the key itself is never stored in a cookie."""
+    return hmac.new(env.pulsarr_api_key.encode(), b"pulsarr-gui-cookie-v1", hashlib.sha256).hexdigest()
+
+
+def _cookie_ok(candidate: str | None) -> bool:
+    return bool(candidate) and hmac.compare_digest(candidate.encode(), _cookie_token().encode())
+
+
 @app.middleware("http")
 async def require_api_key(request: Request, call_next):
     if env.pulsarr_api_key and request.url.path.startswith("/api/") and request.url.path not in _OPEN_PATHS:
-        if not (_key_ok(request.headers.get("x-api-key")) or _key_ok(request.cookies.get(AUTH_COOKIE))):
+        if not (_key_ok(request.headers.get("x-api-key")) or _cookie_ok(request.cookies.get(AUTH_COOKIE))):
             return JSONResponse({"ok": False, "error": "API key required"}, status_code=401)
     return await call_next(request)
 
@@ -126,7 +136,7 @@ async def authenticate(request: Request):
     if not _key_ok(key):
         return JSONResponse({"ok": False, "error": "Wrong API key"}, status_code=401)
     response = JSONResponse({"ok": True, "required": True})
-    response.set_cookie(AUTH_COOKIE, key, httponly=True, samesite="strict", max_age=60 * 60 * 24 * 365)
+    response.set_cookie(AUTH_COOKIE, _cookie_token(), httponly=True, samesite="strict", max_age=60 * 60 * 24 * 365)
     return response
 
 

@@ -20,11 +20,12 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
 from . import urls as urls_module
+from .. import netguard
 from ..fsutil import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -43,29 +44,47 @@ class SourceError(Exception):
     pass
 
 
+class RefusedAddress(SourceError):
+    """The URL points somewhere Pulsarr does not fetch from (see netguard)."""
+
+
 async def fetch_text(
     session: aiohttp.ClientSession,
     url: str,
     timeout: float = 15,
     headers: dict | None = None,
 ) -> str:
-    """GET a source URL. Raises SourceError on a non-200 status; reads at most MAX_SOURCE_BYTES."""
-    async with session.get(
-        url,
-        timeout=aiohttp.ClientTimeout(total=timeout),
-        headers=headers or {"User-Agent": DEFAULT_USER_AGENT},
-    ) as resp:
-        if resp.status != 200:
-            raise SourceError(f"HTTP {resp.status}")
-        # content.read(n) returns whatever has arrived so far, not the whole body:
-        # read chunk by chunk until the end (or the cap).
-        chunks, size = [], 0
-        async for chunk in resp.content.iter_chunked(65536):
-            chunks.append(chunk)
-            size += len(chunk)
-            if size >= MAX_SOURCE_BYTES:
-                break
-        return b"".join(chunks)[:MAX_SOURCE_BYTES].decode(resp.charset or "utf-8", errors="ignore")
+    """
+    GET a source URL. Raises SourceError on a non-200 status or an address
+    Pulsarr does not fetch from (see netguard); reads at most MAX_SOURCE_BYTES.
+    Redirects are followed by hand so every hop gets the same address check.
+    """
+    for _ in range(netguard.MAX_REDIRECTS + 1):
+        try:
+            await netguard.check_url(url)
+        except netguard.UnsafeURL as exc:
+            raise RefusedAddress(str(exc)) from exc
+        async with session.get(
+            url,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+            headers=headers or {"User-Agent": DEFAULT_USER_AGENT},
+            allow_redirects=False,
+        ) as resp:
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                url = urljoin(url, resp.headers["Location"])
+                continue
+            if resp.status != 200:
+                raise SourceError(f"HTTP {resp.status}")
+            # content.read(n) returns whatever has arrived so far, not the whole body:
+            # read chunk by chunk until the end (or the cap).
+            chunks, size = [], 0
+            async for chunk in resp.content.iter_chunked(65536):
+                chunks.append(chunk)
+                size += len(chunk)
+                if size >= MAX_SOURCE_BYTES:
+                    break
+            return b"".join(chunks)[:MAX_SOURCE_BYTES].decode(resp.charset or "utf-8", errors="ignore")
+    raise SourceError("too many redirects")
 
 
 # ---------------------------------------------------------------------------
