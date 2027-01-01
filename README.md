@@ -72,14 +72,14 @@ The live trackers are then scored 0-100:
 | Reputation | 10 | How many of your source lists carry it |
 | Protocol | 5 | UDP is lighter for both sides (optional) |
 
-A component with no data for a tracker is left out and the rest are rescaled, so a new tracker is not punished for having no history with you.
+A component with no data for a tracker is left out and the rest are rescaled, so a new tracker is not punished for having no history with you. The exception is coverage: a tracker that will not answer scrapes is assumed to be half as good as the typical tracker, so it cannot outrank one that is proven to carry your torrents.
 
 Selection then takes the top trackers, subject to:
 
 - blacklisted hosts are excluded (ngosang's public blacklist by default);
 - closed trackers that have none of your torrents are excluded;
 - your minimum score and maximum latency, if set;
-- **diversity**: one tracker per operator (same IP or same base domain) before a second from the same operator, so twenty slots are twenty different servers;
+- **diversity**: one tracker per operator (same /24 network or same base domain) before a second from the same operator, so twenty slots are twenty different servers;
 - if fewer than *Keep Current List Below* qualify (for example on a bad network night), qBittorrent's existing list is left alone.
 
 ### The coverage sample

@@ -7,7 +7,9 @@ components below; a component with no data for a tracker is left out and the
 rest are rescaled, so the total is always 0-100.
 
   coverage    35  share of the sampled torrents this tracker has seeders for,
-                  relative to the best tracker in the field (from the scrape)
+                  relative to the best tracker in the field (from the scrape).
+                  A tracker that does not answer scrapes is assumed to be half
+                  as good as the typical one: unproven, not average.
   stability   25  recency-weighted uptime, less a penalty for flapping
   feedback    15  share of torrents where qBittorrent reports this tracker "working"
   latency     10  reply time on a log scale (30 ms = full, 3 s = none)
@@ -24,6 +26,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import statistics
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
@@ -32,6 +35,7 @@ from .. import db
 WEIGHTS = {"coverage": 35, "stability": 25, "feedback": 15, "latency": 10, "reputation": 10, "protocol": 5}
 
 LATENCY_BEST_MS, LATENCY_WORST_MS = 30, 3000
+UNKNOWN_COVERAGE_FACTOR = 0.5    # unmeasurable coverage counts as this share of the field median
 MIN_FEEDBACK_TORRENTS = 3        # fewer contacted torrents than this says nothing reliable
 STABILITY_PRIOR_RUNS = 3         # a tracker with little history is pulled toward 50%
 
@@ -84,6 +88,7 @@ def compute_scores(
     up = [r for r in probe_results if r.up is True]
     coverages = [stats[r.url]["coverage"] for r in up if r.url in stats and stats[r.url]["coverage"] is not None]
     best_coverage = max(coverages, default=0.0)
+    assumed_coverage = UNKNOWN_COVERAGE_FACTOR * statistics.median(coverages) if coverages else 0.0
     source_counts = [stats[r.url]["sources"] for r in up if r.url in stats]
     multi_source = max(source_counts, default=1) > 1
 
@@ -96,8 +101,11 @@ def compute_scores(
         scheme = urlsplit(r.url).scheme
 
         comp: dict[str, float | None] = dict.fromkeys(WEIGHTS)
-        if stat["coverage"] is not None and best_coverage > 0:
-            comp["coverage"] = WEIGHTS["coverage"] * stat["coverage"] / best_coverage
+        if best_coverage > 0:
+            # When nobody could be measured the component is dropped for everyone;
+            # otherwise a tracker that would not answer gets the cautious assumption.
+            coverage = stat["coverage"] if stat["coverage"] is not None else assumed_coverage
+            comp["coverage"] = WEIGHTS["coverage"] * coverage / best_coverage
         comp["stability"] = _stability_points(stat)
         fb = feedback.get(r.url)
         if fb and fb["contacted"] >= MIN_FEEDBACK_TORRENTS:
@@ -143,6 +151,14 @@ def base_domain(url: str) -> str:
         return ".".join(host.split(".")[-2:])
 
 
+def network_key(ip: str | None) -> str | None:
+    """Trackers in the same /24 are almost always one operator's cluster."""
+    if not ip:
+        return None
+    parts = ip.split(".")
+    return ".".join(parts[:3]) if len(parts) == 4 else ip
+
+
 def select(
     scores: list[TrackerScore],
     max_trackers: int,
@@ -159,7 +175,7 @@ def select(
       - closed tracker (refuses unknown torrents) that also has none of the sampled torrents
       - below min_score, or slower than max_latency_ms
 
-    Diversity: first one tracker per operator (same IP address or same base
+    Diversity: first one tracker per operator (same /24 network or same base
     domain), then a second per operator, then whatever is left, until max_trackers.
     """
     blacklist_hosts = blacklist_hosts or set()
@@ -179,7 +195,7 @@ def select(
 
     chosen: list[TrackerScore] = []
     per_operator: dict[str, int] = {}
-    per_ip: dict[str, int] = {}
+    per_net: dict[str, int] = {}
 
     # Pass 1: one per operator and per address. Pass 2: a second one. Pass 3: anything eligible.
     for cap in (1, 2, None):
@@ -188,16 +204,16 @@ def select(
                 break
             if not s.eligible or s.selected:
                 continue
-            operator = base_domain(s.url)
+            operator, net = base_domain(s.url), network_key(s.ip)
             if cap is not None and (
-                per_operator.get(operator, 0) >= cap or (s.ip and per_ip.get(s.ip, 0) >= cap)
+                per_operator.get(operator, 0) >= cap or (net and per_net.get(net, 0) >= cap)
             ):
                 continue
             s.selected = True
             chosen.append(s)
             per_operator[operator] = per_operator.get(operator, 0) + 1
-            if s.ip:
-                per_ip[s.ip] = per_ip.get(s.ip, 0) + 1
+            if net:
+                per_net[net] = per_net.get(net, 0) + 1
 
     for s in scores:
         if s.eligible and not s.selected:

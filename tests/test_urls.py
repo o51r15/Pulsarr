@@ -52,3 +52,9 @@ def test_normalize_many_counts():
     ])
     assert valid == {"udp://a.example:1/announce"}
     assert (ipv6, invalid) == (1, 2)
+
+
+def test_repo_blacklist_files_are_not_tracker_lists():
+    from app.core.collect import _is_tracker_list_path
+    assert _is_tracker_list_path("trackers_best.txt") and _is_tracker_list_path("lists/All.TXT")
+    assert not _is_tracker_list_path("blacklist.txt") and not _is_tracker_list_path("README.md")

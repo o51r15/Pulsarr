@@ -123,6 +123,12 @@ async def fetch_raw_lists(
 # GitHub repos — crawled and cached by commit SHA
 # ---------------------------------------------------------------------------
 
+def _is_tracker_list_path(path: str) -> bool:
+    """.txt files, except a repo's own blacklist (trackers it warns against)."""
+    lowered = path.lower()
+    return lowered.endswith(".txt") and "blacklist" not in lowered and "blocklist" not in lowered
+
+
 async def _get_repo_txt_files(
     session: aiohttp.ClientSession,
     repo_path: str,
@@ -173,7 +179,7 @@ async def _get_repo_txt_files(
     txt_files = [
         f"https://raw.githubusercontent.com/{repo_path}/HEAD/{item['path']}"
         for item in tree.get("tree", [])
-        if item.get("type") == "blob" and item.get("path", "").endswith(".txt")
+        if item.get("type") == "blob" and _is_tracker_list_path(item.get("path", ""))
     ][:20]
 
     cache[repo_path] = {"commit_sha": latest_sha, "files": txt_files}
@@ -212,7 +218,10 @@ async def fetch_github_repos(
             continue
 
         label = repo.label or repo.url
-        txt_files = await _get_repo_txt_files(session, repo_path, headers, cache)
+        txt_files = [
+            f for f in await _get_repo_txt_files(session, repo_path, headers, cache)
+            if _is_tracker_list_path(f)          # also filters file lists cached by older versions
+        ]
 
         repo_trackers: set[str] = set()
         for file_url in txt_files:

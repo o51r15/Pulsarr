@@ -24,6 +24,18 @@ def test_coverage_outranks_latency():
     assert scores[0].coverage_pct == 80.0
 
 
+def test_unmeasurable_coverage_is_cautious_not_average():
+    """A tracker that will not answer scrapes must not outrank one proven to carry most of the library."""
+    proven = ProbeResult("udp://proven.example:1/a", True, latency_ms=300, open=True)
+    best = ProbeResult("udp://best.example:1/a", True, latency_ms=300, open=True)
+    silent = ProbeResult("udp://silent.example:1/a", True, latency_ms=40, open=True)
+    stats = {proven.url: stat(coverage=0.6), best.url: stat(coverage=0.9), silent.url: stat(coverage=None)}
+    scores = {s.url: s for s in scoring.compute_scores([proven, best, silent], stats, {})}
+    assert scores[silent.url].total < scores[proven.url].total < scores[best.url].total
+    assert scores[silent.url].coverage_pct is None                 # still shown as "not measured"
+    assert 0 < scores[silent.url].components["coverage"] < scores[proven.url].components["coverage"]
+
+
 def test_missing_components_are_rescaled_not_zeroed():
     r = ProbeResult("udp://a.example:1/announce", True, latency_ms=30, open=True)
     (s,) = scoring.compute_scores([r], {r.url: stat()}, {})
@@ -95,6 +107,10 @@ def test_selection_prefers_different_operators():
     same = [_score("http://93.0.0.1:1337/a", 99, ip="93.0.0.1"), _score("udp://tracker.named.example:1337/a", 98, ip="93.0.0.1"),
             _score("udp://other.example:1/a", 50, ip="10.9.9.9")]
     assert scoring.select(same, 2) == ["http://93.0.0.1:1337/a", "udp://other.example:1/a"]
+    # neighbours in one /24 are one operator's cluster
+    cluster = [_score("udp://65.1.1.33:1/a", 90, ip="65.1.1.33"), _score("udp://65.1.1.17:1/a", 89, ip="65.1.1.17"),
+               _score("udp://8.8.1.1:1/a", 40, ip="8.8.1.1")]
+    assert scoring.select(cluster, 2) == ["udp://65.1.1.33:1/a", "udp://8.8.1.1:1/a"]
     # with room to spare, second entries per operator are allowed back in, best first
     assert scoring.select(scores, 5)[:2] == ["udp://t1.big.example:1/a", "udp://t2.big.example:2/a"]
     assert len(scoring.select(scores, 50)) == 6
