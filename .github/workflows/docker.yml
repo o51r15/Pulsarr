@@ -1,10 +1,12 @@
 name: Build & Push Docker Image
 
-# master  -> :latest and :<short sha>
-# v1.2.3  -> :1.2.3, :1.2 and :latest
+# master        -> :dev and :<short sha>
+# v1.2.3        -> :1.2.3, :1.2 and :latest   (releases are the only thing that moves :latest)
+# v1.2.3-rc1    -> :1.2.3-rc1 only
+# unraid branch -> :branch-unraid and :<short sha>, for testing before a merge
 on:
   push:
-    branches: [ master ]
+    branches: [ master, unraid ]
     tags: [ 'v*' ]
 
 jobs:
@@ -36,9 +38,13 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          # latest=auto adds :latest for release tags only, never for a branch build.
+          flavor: |
+            latest=auto
           tags: |
             type=sha,prefix=,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=dev,enable={{is_default_branch}}
+            type=ref,event=branch,prefix=branch-,enable=${{ github.ref_name != github.event.repository.default_branch }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
@@ -67,4 +73,11 @@ jobs:
               python3 -c "import app, app.main, app.probe_worker; print(\"pulsarr\", app.__version__)"
               echo "{\"urls\": [], \"hashes\": []}" | python3 -m app.probe_worker
               docker --version'
+            echo "== $platform as 99:100"
+            docker run --rm --platform "$platform" -e PUID=99 -e PGID=100 -e UMASK=022 "$IMAGE" sh -c '
+              set -e
+              test "$(id -u):$(id -g)" = "99:100"
+              test "$(stat -c %u:%g /app/data)" = "99:100"
+              touch /app/data/write-test
+              echo "{\"urls\": [], \"hashes\": []}" | python3 -m app.probe_worker'
           done

@@ -100,6 +100,13 @@ PORT=7374
 PULSARR_API_KEY=pick-something-long
 ```
 
+To keep Pulsarr from running as root, add the numbers of the user and group that should own its `data` folder (`id` in a terminal shows yours):
+
+```
+PUID=1000
+PGID=1000
+```
+
 `TZ` is your [time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), so that a schedule for 03:00 means 3 in the morning where you are. Run `docker compose up -d` again afterwards.
 
 ### Updating
@@ -111,7 +118,7 @@ docker compose pull
 docker compose up -d
 ```
 
-`latest` follows the newest build. To stay on a release, put its number in the compose file instead, for example `ghcr.io/o51r15/pulsarr:3.0.0`.
+`latest` is the newest release. To stay on one release, put its number in the compose file instead, for example `ghcr.io/o51r15/pulsarr:3.1.1`. `dev` is the newest build of the code between releases, for testing.
 
 Coming from version 2? Your sources, schedules and history are brought over the first time version 3 starts. [Upgrading from 2.x](https://github.com/o51r15/Pulsarr/wiki/Upgrading-from-2.x) has the details.
 

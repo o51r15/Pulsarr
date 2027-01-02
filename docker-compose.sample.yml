@@ -24,6 +24,9 @@ services:
       - QBT_PASS=${QBT_PASS}
       - VPN_CONTAINER=${VPN_CONTAINER:-}
       - TZ=${TZ:-UTC}
+      - PUID=${PUID:-}
+      - PGID=${PGID:-}
+      - UMASK=${UMASK:-}
       - PULSARR_API_KEY=${PULSARR_API_KEY:-}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       - NTFY_URL=${NTFY_URL:-}
